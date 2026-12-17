@@ -2,11 +2,28 @@
 
 **English** · [Simplified Chinese](README.zh-CN.md)
 
-Load ASI mods for GTA VI offline story mode under Larp on Windows x64. The runtime fits in one DLL. Install the plugins you want separately.
+ScriptViceHookVI loads `.asi` mods for **GTA VI offline story mode** under Larp on Windows x64. Install your mods separately. The runtime has no built-in trainer or menu.
 
-[**Published RC1 runtime**](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-Runtime.zip) · [RC1 SDK](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-SDK.zip) · [2.0.0-rc.1 release notes and checksums](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.1)
+## Download RC3
 
-**2.0.0-rc.3 development build.** RC3 passed offline tests. The separate RC1 in-game run used Larp 1.3.0 and Scarlett 1.0.2.1 (build `1794606036`). Other title builds have no verified profile. GTA V ASIs are incompatible. Only use trusted mods. Each ASI runs native code inside Larp.
+| For | Download | Contents |
+| --- | --- | --- |
+| **Players** | [ScriptViceHookVI-Runtime.zip](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.3/ScriptViceHookVI-Runtime.zip) | Just `ScriptHookVI.dll`. Start here to install mods. |
+| **Mod authors** | [ScriptViceHookVI-SDK.zip](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.3/ScriptViceHookVI-SDK.zip) | SHVI 1.18 headers, x64 import library, NativeDB, six C++ examples, prebuilt Lua and C# bridges, and offline tools. |
+
+[2.0.0-rc.3 prerelease notes and SHA-256 checksums](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.3) · [Installation](#install-or-upgrade) · [Test results](docs/VALIDATION.md)
+
+**Compatibility** · Scarlett 1.0.2.1 (build `1794606036`) is the only supported game build. GTA V ASIs are incompatible. Only install trusted plugins because each ASI runs native code inside Larp.
+
+## RC3 highlights
+
+- **Plugin selection.** The loader uses [manifests](docs/MANIFESTS.md) to select a plugin variant for the current build, check dependencies and log conflicts. The [SDK checker](docs/CHECKER.md) can detect the build from your Larp configuration (`--larp`) or the game executable (`--title`) without launching the game.
+- **Lua and C# scripts.** Each [optional bridge](docs/SCRIPTING.md) runs up to 16 scripts with delayed callbacks, entity counts and on-screen notifications. If a script fails at startup or during a tick, the bridge disables that script and logs its name.
+- **VISE plugins.** The [VISE 1.4 guest subset](docs/VISE.md) supports cross-plugin events, cooperative scripts, HUD drawing and key callbacks. Enable a compatible guest with `"api": "vise"` in its manifest. Use only one host per plugin.
+- **Resource packs.** The [pack tools](docs/PACKS.md) check dependencies, conflicts and SHA-256 hashes. Plugins can read staged character, vehicle and map files through [`shvi.mount`](docs/MOUNT.md). The game still needs a separate loader such as VISE-VFS to see those files.
+- **DUET.** The [DUET checker](docs/DUET.md) flags missing files, duplicate loaders and character pack conflicts. The loader and host check passed in isolation. Opening the editor with F8 and switching characters in game remain unverified.
+
+**Offline testing** · RC3 passed 31 tests plus four scripting tests. The portable host completed 180 start/stop cycles in 15 minutes. [Three public VISE examples](docs/THIRD_PARTY_TESTS.md) passed in 13 combinations of sample and SDK version across ABI 1.0–1.4. RC3 has not been tested in a live game session.
 
 ## Install or upgrade
 
@@ -27,7 +44,9 @@ Larp/
         └── shvi.log
 ```
 
-The runtime has no trainer or built-in menu. With no plugins it stays idle by default. If only the legacy `mods/shvi/plugins` directory contains ASIs, the runtime uses that directory and writes `mods/shvi/shvi.log`. It selects one directory per run.
+With no plugins the runtime stays idle by default. If only the legacy `mods/shvi/plugins` directory contains ASIs, the runtime uses that directory and writes `mods/shvi/shvi.log`. It selects one directory per run.
+
+For a mod that requires a script bridge, follow the [bridge installation guide](docs/SCRIPTING.md#install). Copy only the required files from the SDK. The C# bridge requires the Windows x64 .NET 10 runtime.
 
 ## If a mod prevents startup
 
@@ -37,21 +56,11 @@ The runtime has no trainer or built-in menu. With no plugins it stays idle by de
 
 ## Develop a mod
 
-The [SDK guide](docs/SDK.md) starts with a plugin that logs one line on the first gameplay tick. The SDK ZIP includes all examples. The player runtime needs neither a compiler nor a scripting runtime by itself.
+Follow the [SDK guide](docs/SDK.md) to build `Hello.asi`. It writes one line to the log on the first gameplay tick. The [C++ examples](sdk/examples/native) also include [MountReader](sdk/examples/native/MountReader.cpp) for verified file reads and [VisePulse](sdk/examples/native/VisePulse.cpp) for deferred events.
 
-| Goal | Guide |
-| --- | --- |
-| Use the SHVI 1.18 C ABI, native calls, entities, input or rendering | [Plugin guide](docs/PLUGINS.md) · [C++ examples](sdk/examples/native) |
-| Check capabilities, diagnose loading and reserve a shared key | [Optional services](docs/SERVICES.md) |
-| Share named files with other plugins | [Read-only data packs](docs/RESOURCES.md) |
-| Read verified loose files directly from the DLL | [Mount service](docs/MOUNT.md) |
-| Use VISE guest events, fibers, HUD drawing or key callbacks | [VISE 1.4 subset](docs/VISE.md) · [Sample tests](docs/THIRD_PARTY_TESTS.md) |
-| Use the optional Lua and C# bridges for multiple scripts, timers, counters and notifications | [Scripting examples](docs/SCRIPTING.md) |
-| Check a DUET installation, import characters or stage loose files | [DUET preflight](docs/DUET.md) · [Pack tools](docs/PACKS.md) |
-| Inspect ASI packages and review results from 32 binaries | [Compatibility survey](docs/SURVEY.md) |
-| Inspect an ASI without running it or look up a native | [Offline checker](docs/CHECKER.md) |
-
-Version 2.0 keeps the SHVI 1.18 table and adds separately versioned services. VISE guest support is opt-in and limited to a subset. Packs supply data to cooperating plugins. They do not replace game archives or provide VISE-VFS. See [validation and known limits](docs/VALIDATION.md) for the tested combinations.
+- The [plugin guide](docs/PLUGINS.md) covers native calls, entities, input and rendering. RC3 preserves the SHVI 1.18 C ABI.
+- [Optional services](docs/SERVICES.md) expose host capabilities, plugin diagnostics and shared key claims. [Read-only data packs](docs/RESOURCES.md) let plugins share named files.
+- The [compatibility survey](docs/SURVEY.md) lists static inspection results for 32 ASIs. A matching entry point alone cannot establish that a mod runs in game.
 
 ## Build and test
 
