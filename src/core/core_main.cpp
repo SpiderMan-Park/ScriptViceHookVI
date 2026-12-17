@@ -1,6 +1,7 @@
 // Single-file offline story runtime for Larp. Adapted 2026-12-17 from ScriptHook VI 0.8.1.
 // Loads one private directory only. No proxy, out-of-process helper, console or trainer.
 #include "builtin.h"
+#include "build_version.h"
 #include <vise.h>
 #include <intrin.h>
 #include "callbacks.h"

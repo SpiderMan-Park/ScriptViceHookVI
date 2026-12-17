@@ -1,3 +1,4 @@
+// ScriptViceHookVI, 2026-12-17. Hold loader references while reading the module snapshot.
 #include "title_finder.h"
 
 #include <windows.h>

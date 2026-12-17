@@ -32,7 +32,7 @@ SHVIX uint64_t shviNativeByName(const char* name){
     return catalog.Id(key);
 }
 SHVIX int getGameVersion(){return ApiGameBuild()==1794606036u?1021:0;}
-SHVIX const char* shviVersion(){return "0.8.1.1-larp";}
+SHVIX const char* shviVersion(){return build::directVersion;}
 SHVIX const char* shviLanguage(){
     switch(PRIMARYLANGID(GetUserDefaultUILanguage())){
         case LANG_CHINESE:return "zh";

@@ -1,0 +1,2988 @@
+// Adapted from ScriptHook VI v0.8.1, tests/tests.cpp.
+// Unit tests for the generic core. No game needed: fake memory images, fake
+// native handlers, a fake clock and a fake shvi_api table.
+#include <cmath>
+#include "core/callbacks.h"
+#include "core/crossmap.h"
+#include "core/denylist.h"
+#include "core/engine_call.h"
+#include "core/fiber_scheduler.h"
+#include "core/game_profile.h"
+#include "core/probes.h"
+#include "games/gta6/gta6_mode.h"
+#include "core/invoker.h"
+#include "core/log.h"
+#include "core/joaat.h"
+#include "core/online_guard.h"
+#include "core/ped_create.h"
+#include "core/pattern.h"
+#include "core/pe.h"
+#include "shvi/shvi.hpp"
+#include "games/gta6/vi_script.h"
+#include "games/gta6/vi_native_task.h"
+#include "games/gta6/vi_task_arena.h"
+#include "core/game_ready.h"
+#include "games/gta6/vi_ecs.h"
+#include "games/gta6/vi_thread_context.h"
+#include "games/gta6/vi_ui_adapters.h"
+#include "core/json.h"
+#include "core/native_table.h"
+#include "core/trampoline.h"
+#include "engine/draw.h"
+#include "engine/notify.h"
+#include "core/host_info.h"
+#include "core/hot_reload.h"
+#include "core/input_block.h"
+#include "core/title_finder.h"
+#include "shvi/natives_vi.hpp"
+#include "shvi/vi_ui.hpp"
+#include "shvi/ui.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <latch>
+#include <cmath>
+#include <thread>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static int g_failed = 0, g_checks = 0;
+#define CHECK(c)                                                                  \
+    do {                                                                          \
+        ++g_checks;                                                               \
+        if (!(c)) { ++g_failed; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } \
+    } while (0)
+
+struct TestCase { const char* name; void (*fn)(); };
+static std::vector<TestCase>& Tests() { static std::vector<TestCase> t; return t; }
+#define TEST(n) static void n(); static const bool n##_reg = (Tests().push_back({#n, n}), true); static void n()
+
+using namespace shvi;
+
+// ------------------------------------------------------------------ joaat
+TEST(joaat_matches_known_hashes) {
+    CHECK(Joaat("adder") == 0xB779A091u);
+    CHECK(Joaat("ADDER") == Joaat("adder"));
+    CHECK(Joaat("player_story000_00") == 0xE472B687u);  // GTA VI, Leonida/docs/modding.md
+    CHECK(Joaat("cs_mandy") == 0xD7C0CDFFu);
+}
+
+// Values computed by the game's own atStringHash (0x144FC21D0, Xbox ts
+// 1794606036) through `shvi_scan --hash`: '\' hashes as '/', and a leading
+// quote makes the hash stop at the closing quote.
+TEST(joaat_matches_game_string_hash_on_paths_and_quotes) {
+    CHECK(Joaat("a\\b") == 0x88D8A887u);
+    CHECK(Joaat("a/b") == 0x88D8A887u);
+    CHECK(Joaat("\"quoted\"x") == 0x29951E84u);
+    CHECK(Joaat("\"quoted\"x") == Joaat("quoted"));
+}
+
+// ------------------------------------------------------------------ pattern
+TEST(pattern_parse) {
+    auto p = scan::Pattern::Parse("48 8D 0D ? ?? FF");
+    CHECK(p && p->size() == 6);
+    CHECK(p->mask[3] == 0 && p->mask[4] == 0 && p->mask[5] == 1 && p->bytes[5] == 0xFF);
+    CHECK(!scan::Pattern::Parse("48 8G"));
+    CHECK(!scan::Pattern::Parse(""));
+}
+
+TEST(pattern_find_and_rip) {
+    // fake image: code at [0,64), data at [64,128)
+    alignas(16) std::uint8_t img[128] = {};
+    auto base = reinterpret_cast<std::uintptr_t>(img);
+    // at 10: lea rcx, [rip + X] -> target = 10 + 7 + disp = 100
+    std::uint8_t lea[] = {0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0x48, 0x8B, 0x14, 0xFA};
+    std::int32_t disp = 100 - (10 + 7);
+    std::memcpy(lea + 3, &disp, 4);
+    std::memcpy(img + 10, lea, sizeof(lea));
+
+    scan::Scanner s({base, sizeof(img)}, {{base, 64}});
+    scan::Target t{"table", {{"48 8D 0D ? ? ? ? 48 8B 14 FA", {scan::Add(3), scan::Rip()}}}};
+    auto hit = s.Resolve(t);
+    CHECK(hit && hit->value == base + 100 && hit->candidate == 0);
+}
+
+TEST(pattern_falls_through_ambiguous_and_validates) {
+    alignas(16) std::uint8_t img[256] = {};
+    auto base = reinterpret_cast<std::uintptr_t>(img);
+    std::uint8_t sig[] = {0xAA, 0xBB, 0xCC, 0x01};
+    std::memcpy(img + 8, sig, 4);
+    sig[3] = 0x02;
+    std::memcpy(img + 40, sig, 4);  // second, different match of "AA BB CC ?"
+    std::uint8_t other[] = {0x11, 0x22, 0x33, 0x44};
+    std::memcpy(img + 80, other, 4);
+
+    scan::Scanner s({base, sizeof(img)}, {{base, sizeof(img)}});
+    scan::Target ambiguous{"x", {{"AA BB CC ?", {}}, {"11 22 33 44", {}}}};
+    auto hit = s.Resolve(ambiguous);
+    CHECK(hit && hit->candidate == 1 && hit->value == base + 80);
+
+    // validator picks the right one of the two raw matches
+    scan::Target validated{"y", {{"AA BB CC ?", {}}}, true,
+                           [&](std::uintptr_t v) { return *reinterpret_cast<std::uint8_t*>(v + 3) == 0x02; }};
+    hit = s.Resolve(validated);
+    CHECK(hit && hit->value == base + 40);
+
+    scan::Target missing{"z", {{"DE AD BE EF", {}}}};
+    auto rep = scan::ResolveAll(s, std::vector<scan::Target>{missing});
+    CHECK(!rep.Ok() && rep.missingRequired.size() == 1);
+}
+
+TEST(pattern_read_i32_value_target) {
+    alignas(16) std::uint8_t img[64] = {};
+    auto base = reinterpret_cast<std::uintptr_t>(img);
+    std::int32_t off = 0x830;
+    std::memcpy(img + 4, &off, 4);
+    std::uint8_t sig[] = {0x48, 0x8B, 0x04, 0xD0};
+    std::memcpy(img + 8, sig, 4);
+    scan::Scanner s({base, sizeof(img)}, {{base, sizeof(img)}});
+    scan::Target t{"tls", {{"48 8B 04 D0", {scan::Add(-4), scan::ReadI32()}}}};
+    auto hit = s.Resolve(t);
+    CHECK(hit && hit->value == 0x830);
+}
+
+// ------------------------------------------------------------------ invoker
+namespace fake {
+void Add(rage::NativeCallContext* c) {
+    auto a = static_cast<std::int64_t*>(c->args);
+    static_cast<std::int64_t*>(c->ret)[0] = a[0] + a[1];
+}
+void Half(rage::NativeCallContext* c) {
+    float f;
+    std::memcpy(&f, c->args, 4);
+    f *= 0.5f;
+    std::memcpy(c->ret, &f, 4);
+}
+// GET_ENTITY_COORDS-like: returns a Vector3 in 3 slots
+void Coords(rage::NativeCallContext* c) {
+    rage::scrVector v{1.5f, 0, 2.5f, 0, 3.5f, 0};
+    std::memcpy(c->ret, &v, sizeof(v));
+}
+// GET_MODEL_DIMENSIONS-like: two Vector3* out params via the fix-up buffers
+void Dims(rage::NativeCallContext* c) {
+    auto args = static_cast<std::uint64_t*>(c->args);
+    for (int i = 0; i < 2; ++i) {
+        c->outVectors[c->dataCount] = reinterpret_cast<rage::scrVector*>(args[1 + i]);
+        c->inVectors[c->dataCount] = {10.f * (i + 1), 20.f * (i + 1), 30.f * (i + 1), 0};
+        ++c->dataCount;
+    }
+}
+void Crash(rage::NativeCallContext*) { *static_cast<volatile int*>(nullptr) = 1; }
+}  // namespace fake
+
+static Invoker MakeInvoker() {
+    return Invoker([](std::uint64_t h) -> rage::NativeHandler {
+        switch (h) {
+        case 1: return fake::Add;
+        case 2: return fake::Half;
+        case 3: return fake::Coords;
+        case 4: return fake::Dims;
+        case 5: return fake::Crash;
+        default: return nullptr;
+        }
+    });
+}
+
+TEST(invoker_args_and_returns) {
+    Invoker inv = MakeInvoker();
+    CHECK(inv.Invoke<int>(1, 40, 2) == 42);
+    CHECK(inv.Invoke<int>(1, -5, 2) == -3);  // sign extension
+    CHECK(inv.Invoke<float>(2, 3.0f) == 1.5f);
+    auto v = inv.Invoke<rage::scrVector>(3);
+    CHECK(v.x == 1.5f && v.y == 2.5f && v.z == 3.5f);
+}
+
+TEST(invoker_vector_fixup) {
+    Invoker inv = MakeInvoker();
+    rage::scrVector mn{}, mx{};
+    inv.Invoke<void>(4, 0x1234u, &mn, &mx);
+    CHECK(mn.x == 10.f && mn.y == 20.f && mn.z == 30.f);
+    CHECK(mx.x == 20.f && mx.y == 40.f && mx.z == 60.f);
+}
+
+TEST(invoker_unresolved_fault_and_gate) {
+    Invoker inv = MakeInvoker();
+    CHECK(inv.Invoke<int>(999) == 0 && inv.LastCallFailed() && inv.UnresolvedCount() == 1);
+    CHECK(inv.Invoke<int>(5) == 0 && inv.LastCallFailed() && inv.FaultCount() == 1);  // SEH caught
+    bool open = false;
+    inv.SetGate([&] { return open; });
+    CHECK(inv.Invoke<int>(1, 1, 1) == 0 && inv.LastCallFailed());
+    CHECK(inv.InvokeUnchecked<int>(1, 1, 1) == 2);  // guard probes bypass the gate
+    open = true;
+    CHECK(inv.Invoke<int>(1, 1, 1) == 2);
+}
+
+TEST(invoker_fault_log_names_code_and_place) {
+    const std::wstring path = L"shvi_invoker_fault_test.log";
+    shvi::log::Init(path);
+    Invoker inv = MakeInvoker();
+    CHECK(inv.Invoke<int>(5) == 0 && inv.FaultCount() == 1);
+    std::string text;
+    if (FILE* f = _wfsopen(path.c_str(), L"r", _SH_DENYNO)) {
+        char buf[1024];
+        while (std::fgets(buf, sizeof(buf), f)) text += buf;
+        std::fclose(f);
+    }
+    CHECK(text.find("faulted: exception 0xC0000005 at ") != std::string::npos);
+    CHECK(text.find(".exe+0x") != std::string::npos);
+    CHECK(text.find("data address 0x0") != std::string::npos);
+}
+
+TEST(invoker_crossmap) {
+    Crossmap cm;
+    std::size_t bad = 0;
+    CHECK(cm.Parse("; old -> new\n0xAAAA 0x1\n garbage\n0xBBBB\t0x2 # c\n", &bad) == 2 && bad == 1);
+    Invoker inv = MakeInvoker();
+    inv.SetCrossmap(&cm);
+    CHECK(inv.Invoke<int>(0xAAAA, 2, 3) == 5);  // old hash routed to handler 1
+}
+
+// ------------------------------------------------------------------ engine calls (VI outcome c)
+namespace eng {
+int Add3(int a, int b, int c) { return a + b + c; }
+float Scale(float v, float k) { return v * k; }
+bool IsNeg(std::int64_t v) { return v < 0; }
+void Store(std::uint32_t* out, std::uint32_t v) { *out = v; }
+rage::scrVec3N Pos(float x) { return {x, x * 2, x * 3, 0}; }
+int Boom(int) { return *static_cast<volatile int*>(nullptr); }
+}  // namespace eng
+
+static EngineTable MakeEngineTable() {
+    EngineTable t;
+    t.Bind<int(int, int, int)>(EngineHash("ADD3"), &eng::Add3);
+    t.Bind<float(float, float)>(EngineHash("SCALE"), &eng::Scale);
+    t.Bind<bool(std::int64_t)>(EngineHash("IS_NEG"), &eng::IsNeg);
+    t.Bind<void(std::uint32_t*, std::uint32_t)>(EngineHash("STORE"), &eng::Store);
+    t.Bind<rage::scrVec3N(float)>(EngineHash("POS"), &eng::Pos);
+    t.Bind<int(int)>(EngineHash("BOOM"), &eng::Boom);
+    return t;
+}
+
+TEST(engine_hash_is_tagged_case_folded_joaat) {
+    CHECK(EngineHash("adder") == (kEngineHashTag | 0xB779A091ull));
+    CHECK(EngineHash("ADDER") == EngineHash("adder"));
+    CHECK((EngineHash("x") >> 48) == (kEngineHashTag >> 48));
+}
+
+TEST(engine_call_marshals_ints_floats_bools_pointers) {
+    EngineTable t = MakeEngineTable();
+    Invoker inv([&](std::uint64_t h) { return t.Find(h); });
+    CHECK(inv.Invoke<int>(EngineHash("ADD3"), 40, 1, 1) == 42);
+    CHECK(inv.Invoke<int>(EngineHash("ADD3"), -5, 2, 0) == -3);
+    CHECK(inv.Invoke<float>(EngineHash("SCALE"), 3.0f, 0.5f) == 1.5f);
+    CHECK(inv.Invoke<bool>(EngineHash("IS_NEG"), std::int64_t{-7}));
+    CHECK(!inv.Invoke<bool>(EngineHash("IS_NEG"), std::int64_t{7}));
+    std::uint32_t cell = 0;
+    inv.Invoke<void>(EngineHash("STORE"), &cell, 0xC0FFEEu);
+    CHECK(cell == 0xC0FFEEu && !inv.LastCallFailed());
+}
+
+TEST(engine_call_widens_vector_return_to_script_layout) {
+    EngineTable t = MakeEngineTable();
+    Invoker inv([&](std::uint64_t h) { return t.Find(h); });
+    auto v = inv.Invoke<rage::scrVector>(EngineHash("POS"), 1.5f);
+    CHECK(v.x == 1.5f && v.y == 3.0f && v.z == 4.5f);
+}
+
+TEST(engine_call_fault_gate_and_unknown) {
+    EngineTable t = MakeEngineTable();
+    Invoker inv([&](std::uint64_t h) { return t.Find(h); });
+    CHECK(inv.Invoke<int>(EngineHash("BOOM"), 1) == 0 && inv.LastCallFailed() && inv.FaultCount() == 1);
+    CHECK(inv.Invoke<int>(EngineHash("NOPE")) == 0 && inv.UnresolvedCount() == 1);
+    inv.SetGate([] { return false; });
+    CHECK(inv.Invoke<int>(EngineHash("ADD3"), 1, 1, 1) == 0 && inv.LastCallFailed());
+    CHECK(t.Size() == 6 && t.Find(EngineHash("ADD3")).Valid());
+}
+
+// GTA VI native handlers take a 24-byte context (Xbox build, VM opcode 139 at
+// 0x143DE7411): {args*, ret*, argCount, retCount}.
+namespace vi_fake {
+void Sum(rage::ViNativeContext* c) {
+    std::uint64_t s = 0;
+    for (std::uint32_t i = 0; i < c->argCount; ++i) s += c->args[i];
+    if (c->ret && c->retCount >= 1) c->ret[0] = s;
+}
+void Vec(rage::ViNativeContext* c) {  // returns three floats, one per slot (script layout)
+    if (!c->ret || c->retCount < 3) return;
+    float xyz[3] = {1.f, 2.f, 3.f};
+    for (int i = 0; i < 3; ++i) { c->ret[i] = 0; std::memcpy(&c->ret[i], &xyz[i], 4); }
+}
+}  // namespace vi_fake
+
+TEST(vi_native_handler_gets_24_byte_context) {
+    EngineTable t;
+    t.BindViNative(EngineHash("VI_SUM"), &vi_fake::Sum);
+    t.BindViNative(EngineHash("VI_VEC"), &vi_fake::Vec);
+    Invoker inv([&](std::uint64_t h) { return t.Find(h); });
+    CHECK(inv.Invoke<std::uint64_t>(EngineHash("VI_SUM"), 40ull, 1ull, 1ull) == 42);
+    auto v = inv.Invoke<rage::scrVector>(EngineHash("VI_VEC"));
+    CHECK(v.x == 1.f && v.y == 2.f && v.z == 3.f);
+}
+
+// Live run 2026-11-25: PLAYER_PED_ID's `js` lands 71 bytes into the handler, so a 64-byte read window
+// finds no id. The live reader must be given at least a page.
+TEST(handler_id_needs_more_than_64_bytes) {
+    namespace vs = shvi::gta6::script;
+    std::vector<std::uint8_t> f = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00,
+                                   0x48, 0x89, 0xCE, 0x78, 0x37};  // push*3; sub rsp; cmp [rcx+10h],0; mov rsi,rcx; js +37h
+    f.resize(71, 0x90);
+    const std::uint64_t id = 0x6471F11FF69D8A77ull;
+    f.insert(f.end(), {0x48, 0x8B, 0x01, 0x48, 0xB9});  // mov rax,[rcx]; mov rcx, imm64
+    for (int i = 0; i < 8; ++i) f.push_back(static_cast<std::uint8_t>(id >> (8 * i)));
+    f.resize(4096, 0x90);
+    CHECK(!vs::HandlerId(f.data(), 64));
+    CHECK(vs::HandlerId(f.data(), 4096) == id);
+}
+
+// ABI 1.5 native_exists: the same resolution a call would use (crossmap first), no call made.
+TEST(invoker_has_mapped_and_abi_1_5) {
+    Invoker inv = MakeInvoker();
+    CHECK(inv.HasMapped(1) && inv.HasMapped(2));
+    CHECK(!inv.HasMapped(0xDEAD));
+    CHECK(inv.UnresolvedCount() == 0);  // asking is not a failed call
+    CHECK(inv.HasMapped(1));            // and does not poison the cache
+    CHECK(inv.Invoke<int>(1, 40, 2) == 42);
+    CHECK(SHVI_ABI_MINOR >= 5);
+    shvi_api a{};
+    a.size = sizeof(shvi_api);
+    CHECK(SHVI_API_HAS(&a, native_exists));
+    CHECK(offsetof(shvi_api, script_function_call) == offsetof(shvi_api, native_exists) + sizeof(void*));  // 1.6 follows
+    CHECK(offsetof(shvi_api, script_object_pin) == offsetof(shvi_api, script_function_call) + sizeof(void*));  // 1.7 follows
+    CHECK(offsetof(shvi_api, hud_subtitle_show) == offsetof(shvi_api, script_object_unpin) + sizeof(void*));  // 1.8 follows
+    CHECK(offsetof(shvi_api, script_owner_tick) == offsetof(shvi_api, script_task_is_completed) + sizeof(void*));  // 1.10 follows
+    CHECK(offsetof(shvi_api, input_block) == offsetof(shvi_api, script_owner_tick) + sizeof(void*));  // 1.11 follows
+    CHECK(offsetof(shvi_api, notify) == offsetof(shvi_api, input_block) + sizeof(void*));
+    CHECK(offsetof(shvi_api, texture_load) == offsetof(shvi_api, notify) + sizeof(void*));
+    CHECK(offsetof(shvi_api, draw_image) == offsetof(shvi_api, texture_load) + sizeof(void*));
+    CHECK(offsetof(shvi_api, ped_create) == offsetof(shvi_api, draw_image) + sizeof(void*));  // 1.12 follows
+    CHECK(offsetof(shvi_api, game_image) == offsetof(shvi_api, ped_create) + sizeof(void*));  // 1.13 follows
+    CHECK(offsetof(shvi_api, game_find) == offsetof(shvi_api, game_image) + sizeof(void*));  // 1.14 follows
+    CHECK(offsetof(shvi_api, game_call) == offsetof(shvi_api, game_find) + sizeof(void*));
+    CHECK(offsetof(shvi_api, game_hook) == offsetof(shvi_api, game_call) + sizeof(void*));
+    CHECK(offsetof(shvi_api, game_unhook) == offsetof(shvi_api, game_hook) + sizeof(void*));
+    CHECK(offsetof(shvi_api, game_tls) == offsetof(shvi_api, game_unhook) + sizeof(void*));  // 1.15 follows
+    CHECK(offsetof(shvi_api, native_hash_from_id) == offsetof(shvi_api, game_tls) + sizeof(void*));  // 1.16 follows
+    {
+        shvi_api h114{};
+        h114.size = static_cast<std::uint32_t>(offsetof(shvi_api, game_tls));  // a host table of ABI 1.14 size
+        CHECK(SHVI_API_HAS(&a, game_tls) && !SHVI_API_HAS(&h114, game_tls) && SHVI_API_HAS(&h114, game_unhook));
+        shvi::api() = &h114;
+        CHECK(shvi::game_tls() == nullptr);  // the C++ wrapper on an older host
+        shvi::api() = nullptr;
+    }
+    CHECK(offsetof(shvi_api, script_point_register) == offsetof(shvi_api, native_hash_from_id) + sizeof(void*));  // 1.17 follows
+    CHECK(offsetof(shvi_api, script_point_unregister) == offsetof(shvi_api, script_point_register) + sizeof(void*));
+    CHECK(SHVI_ABI_MINOR >= 17);
+    {
+        shvi_api h116{};
+        h116.size = static_cast<std::uint32_t>(offsetof(shvi_api, script_point_register));  // a host table of ABI 1.16 size
+        CHECK(SHVI_API_HAS(&a, script_point_unregister) && !SHVI_API_HAS(&h116, script_point_register) &&
+              SHVI_API_HAS(&h116, native_hash_from_id));
+        shvi::api() = &h116;
+        shvi_script_point_fn fn = [](void*) {};
+        CHECK(shvi::script_point_register(1, fn) == SHVI_E_UNSUPPORTED);  // the C++ wrappers on an older host
+        CHECK(shvi::script_point_unregister(1, fn) == SHVI_E_UNSUPPORTED);
+        shvi::api() = nullptr;
+    }
+    CHECK(offsetof(shvi_api, ui_texture_add) == offsetof(shvi_api, script_point_unregister) + sizeof(void*));  // 1.18 follows
+    CHECK(offsetof(shvi_api, ui_texture_status) == offsetof(shvi_api, ui_texture_add) + sizeof(void*));
+    CHECK(offsetof(shvi_api, ui_texture_remove) == offsetof(shvi_api, ui_texture_status) + sizeof(void*));
+    CHECK(SHVI_ABI_MINOR >= 18 && sizeof(shvi_api) == offsetof(shvi_api, ui_texture_remove) + sizeof(void*));
+    {
+        shvi_api h117{};
+        h117.size = static_cast<std::uint32_t>(offsetof(shvi_api, ui_texture_add));  // a host table of ABI 1.17 size
+        CHECK(!SHVI_API_HAS(&h117, ui_texture_add) && !SHVI_API_HAS(&h117, ui_texture_remove) &&
+              SHVI_API_HAS(&h117, script_point_unregister));
+        shvi::api() = &h117;
+        std::uint64_t key = 1;
+        const char png[16] = {};
+        CHECK(shvi::ui_texture_add("x", png, sizeof png, &key) == SHVI_E_UNSUPPORTED && key == 0);
+        CHECK(shvi::ui_texture_status("x") == SHVI_E_UNSUPPORTED && shvi::ui_texture_remove("x") == SHVI_E_UNSUPPORTED);
+        shvi::api() = nullptr;
+    }
+    {
+        shvi_api h115{};
+        h115.size = static_cast<std::uint32_t>(offsetof(shvi_api, native_hash_from_id));  // a host table of ABI 1.15 size
+        CHECK(SHVI_API_HAS(&a, native_hash_from_id) && !SHVI_API_HAS(&h115, native_hash_from_id) &&
+              SHVI_API_HAS(&h115, game_tls));
+        shvi::api() = &h115;
+        CHECK(shvi::native_hash_from_id(0x6471F11FF69D8A77ull) == 0);  // the C++ wrapper on an older host
+        shvi::api() = nullptr;
+    }
+    {
+        shvi_api h113{};
+        h113.size = static_cast<std::uint32_t>(offsetof(shvi_api, game_find));  // a host table of ABI 1.13 size
+        CHECK(SHVI_API_HAS(&a, game_unhook) && !SHVI_API_HAS(&h113, game_find) && SHVI_API_HAS(&h113, game_image));
+        shvi::api() = &h113;
+        std::uint32_t matches = 7;
+        void* original = &matches;
+        CHECK(shvi::game_find("48 8B", &matches) == nullptr && matches == 0);  // the C++ wrappers on an older host
+        CHECK(shvi::game_call(&matches, 0, nullptr, 0) == SHVI_E_UNSUPPORTED);
+        CHECK(shvi::game_hook(&matches, &matches, &original) == SHVI_E_UNSUPPORTED);
+        CHECK(shvi::game_unhook(&matches) == SHVI_E_UNSUPPORTED);
+        shvi::api() = nullptr;
+    }
+    {
+        shvi_api h112{};
+        h112.size = static_cast<std::uint32_t>(offsetof(shvi_api, game_image));  // a host table of ABI 1.12 size
+        CHECK(SHVI_API_HAS(&a, game_image) && !SHVI_API_HAS(&h112, game_image) && SHVI_API_HAS(&h112, ped_create));
+        shvi::api() = &h112;
+        std::size_t size = 7;
+        CHECK(shvi::game_image(&size) == nullptr && size == 0);  // the C++ wrapper on an older host
+        shvi::api() = nullptr;
+    }
+    {
+        shvi_api h111{};
+        h111.size = static_cast<std::uint32_t>(offsetof(shvi_api, ped_create));  // a host table of ABI 1.11 size
+        CHECK(SHVI_API_HAS(&a, ped_create) && !SHVI_API_HAS(&h111, ped_create) && SHVI_API_HAS(&h111, draw_image));
+        shvi::api() = &h111;
+        shvi_entity_ref ped{};
+        CHECK(shvi::ped_create(1, 0, 0, 0, 0, 0, &ped) == SHVI_E_UNSUPPORTED);
+        shvi::api() = nullptr;
+    }
+    CHECK(offsetof(shvi_api, script_context_enter) == offsetof(shvi_api, hud_help_clear) + sizeof(void*));  // 1.9 follows
+    CHECK(offsetof(shvi_api, script_native_task) == offsetof(shvi_api, script_context_leave) + sizeof(void*));  // also 1.9
+    CHECK(offsetof(shvi_api, script_task_is_completed) == offsetof(shvi_api, script_native_task) + sizeof(void*));
+    {
+        shvi_api old{};
+        old.size = offsetof(shvi_api, script_native_task);  // a host without native tasks
+        shvi::api() = &old;
+        std::uint64_t task = 1, arg = 0;
+        CHECK(shvi::script_native_task(1, 2, &arg, 1, &task) == SHVI_E_UNSUPPORTED);
+        shvi::NativeTask t(1, 2, &arg, 1);
+        CHECK(!t.Started() && t.Result() == SHVI_E_UNSUPPORTED && !t.Done() && !t.Wait(100));
+        bool done = true;
+        CHECK(shvi::script_task_is_completed(1, &done) == SHVI_E_UNSUPPORTED && !done);
+    }
+    {
+        static int pins, unpins, waits;
+        static bool finished;
+        pins = unpins = waits = 0;
+        finished = false;
+        shvi_api fake{};
+        fake.size = sizeof(shvi_api);
+        fake.script_native_task = [](std::uint64_t, std::uint64_t, const std::uint64_t*, std::uint32_t,
+                                     std::uint64_t* task) {
+            *task = 0x1234;
+            return SHVI_OK;
+        };
+        fake.script_object_pin = [](std::uint64_t, std::uint64_t* pin) { *pin = 7; ++pins; return SHVI_OK; };
+        fake.script_object_unpin = [](std::uint64_t pin) { unpins += pin == 7; return SHVI_OK; };
+        fake.script_task_is_completed = [](std::uint64_t task, std::int32_t* done) {
+            *done = task == 0x1234 && finished;
+            return SHVI_OK;
+        };
+        fake.script_wait = [](std::uint32_t) { finished = ++waits == 3; };
+        shvi::api() = &fake;
+        std::uint64_t arg = 0;
+        {
+            shvi::NativeTask t(1, 2, &arg, 1);
+            CHECK(t.Started() && t.Result() == SHVI_OK && pins == 1);
+            CHECK(!t.Done() && t.Wait(1000) && t.Done() && waits == 3);
+        }
+        CHECK(unpins == 1);
+        finished = false;
+        waits = -100;
+        {
+            shvi::NativeTask t(1, 2, &arg, 1);
+            CHECK(!t.Wait(0, 50) && waits == -100);  // a zero timeout checks once and does not wait
+        }
+        CHECK(unpins == 2);
+    }
+    {
+        struct alignas(8) Fake {
+            std::uint8_t head[0x08];
+            std::uint32_t count;
+            std::uint32_t pad0;
+            std::uint32_t stride;
+            std::uint8_t pad1[0x14];
+            std::uint32_t data[2 * 4];
+        } arr{};
+        static_assert(offsetof(Fake, count) == shvi::ScriptArray::kCount);
+        static_assert(offsetof(Fake, stride) == shvi::ScriptArray::kStride);
+        static_assert(offsetof(Fake, data) == shvi::ScriptArray::kData);
+        arr.count = 2;
+        arr.stride = 16;
+        for (std::uint32_t i = 0; i < 8; ++i) arr.data[i] = 0x100 + i;
+        shvi::ScriptArray kits(reinterpret_cast<std::uint64_t>(&arr));
+        std::uint32_t kit[4] = {};
+        CHECK(kits.Ok() && kits.Count() == 2 && kits.Stride() == 16);
+        CHECK(kits.Read(1, &kit) && kit[0] == 0x104 && kit[3] == 0x107);
+        CHECK(!kits.Read(2, &kit));
+        std::uint32_t big[5] = {};
+        CHECK(!kits.Read(0, &big));
+        arr.count = shvi::ScriptArray::kMaxCount + 1;
+        CHECK(!shvi::ScriptArray(reinterpret_cast<std::uint64_t>(&arr)).Ok());
+        CHECK(!shvi::ScriptArray(0).Ok() && shvi::ScriptArray(0).Count() == 0);
+        CHECK(!shvi::ScriptArray(0x10).Ok());  // faulting read
+    }
+    {
+        shvi_api old{};
+        old.size = offsetof(shvi_api, script_context_enter);  // a 1.8 host
+        shvi::api() = &old;
+        CHECK(!SHVI_API_HAS(&old, script_context_leave));
+        shvi::ScriptContext ctx(0x17CA1D94u);
+        CHECK(!ctx.Ok());
+    }
+    {
+        // No api yet, or a host whose size covers 1.9 but leaves the entries null: no context, no task, no crash.
+        shvi::api() = nullptr;
+        CHECK(!shvi::ScriptContext(0x17CA1D94u).Ok());
+        shvi_api empty{};
+        empty.size = sizeof(shvi_api);
+        shvi::api() = &empty;
+        CHECK(!shvi::ScriptContext(0x17CA1D94u).Ok());
+        std::uint64_t task = 1, arg = 0;
+        bool done = true;
+        CHECK(shvi::script_native_task(1, 2, &arg, 1, &task) == SHVI_E_UNSUPPORTED);
+        CHECK(shvi::script_task_is_completed(1, &done) == SHVI_E_UNSUPPORTED && !done);
+    }
+    {
+        // The context leaves through the api it entered with.
+        static int enters, leaves;
+        enters = leaves = 0;
+        shvi_api fake{};
+        fake.size = sizeof(shvi_api);
+        fake.script_context_enter = [](std::uint32_t program) { return ++enters, program == 7 ? SHVI_OK : SHVI_E_NOT_READY; };
+        fake.script_context_leave = [] { return ++leaves, SHVI_OK; };
+        shvi::api() = &fake;
+        {
+            shvi::ScriptContext ok(7), missing(8);
+            CHECK(ok.Ok() && !missing.Ok() && enters == 2);
+            shvi::api() = nullptr;
+        }
+        CHECK(leaves == 1);
+    }
+    CHECK(!shvi::sdk::ReadMemory(&a, 0x8, 1) && !shvi::sdk::ReadMemory(nullptr, 0x20000, 1));
+    {
+        shvi_api old{};
+        old.size = offsetof(shvi_api, hud_subtitle_show);  // a 1.7 host
+        shvi::api() = &old;
+        CHECK(!SHVI_API_HAS(&old, hud_help_show));
+        CHECK(shvi::hud_help_show("x") == SHVI_E_UNSUPPORTED);
+        CHECK(shvi::hud_subtitle_clear() == SHVI_E_UNSUPPORTED);
+    }
+    {
+        shvi_api old{};
+        old.size = offsetof(shvi_api, script_function_call);  // a 1.5 host
+        shvi::api() = &old;
+        CHECK(shvi::script_function_call(1, 2, nullptr, 0, nullptr, 0) == SHVI_E_UNSUPPORTED);
+    }
+    a.size = offsetof(shvi_api, native_exists);  // a 1.4 host
+    CHECK(!SHVI_API_HAS(&a, native_exists) && SHVI_API_HAS(&a, present_unregister));
+    shvi::api() = &a;
+    CHECK(!shvi::native_exists("SET_ENTITY_HEALTH"));  // the wrapper says no on an older host
+    a.size = sizeof(shvi_api);
+    a.native_exists = [](std::uint64_t h) { return h == shvi::sdk::EngineHash("SET_ENTITY_HEALTH") ? 1 : 0; };
+    CHECK(shvi::native_exists("SET_ENTITY_HEALTH") && !shvi::native_exists("NOPE"));
+}
+
+TEST(invoker_target_still_accepts_plain_handlers) {
+    NativeTarget nt = fake::Add;  // implicit from a RAGE handler
+    CHECK(nt.Valid() && nt.handler == fake::Add && !nt.thunk);
+    CHECK(!NativeTarget{}.Valid());
+}
+
+// ------------------------------------------------------------------ probes + GTA VI profile
+namespace probe_fake {
+std::uint32_t GoodHash(const char* s, std::uint32_t seed) {  // RAGE atStringHash rules
+    std::uint32_t h = seed;
+    bool quoted = *s == '"';
+    if (quoted) ++s;
+    for (; *s && !(quoted && *s == '"'); ++s) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        else if (c == '\\') c = '/';
+        h += static_cast<std::uint8_t>(c);
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+std::uint32_t CaseSensitiveHash(const char* s, std::uint32_t seed) {
+    std::uint32_t h = seed;
+    for (; *s; ++s) { h += static_cast<std::uint8_t>(*s); h += h << 10; h ^= h >> 6; }
+    h += h << 3; h ^= h >> 11; h += h << 15;
+    return h;
+}
+std::uint32_t Crashes(const char*, std::uint32_t) { return *static_cast<volatile std::uint32_t*>(nullptr); }
+}  // namespace probe_fake
+
+TEST(probe_string_hash_accepts_joaat_rejects_others) {
+    std::string why;
+    CHECK(probes::StringHashMatchesJoaat(reinterpret_cast<std::uintptr_t>(&probe_fake::GoodHash), &why));
+    CHECK(!probes::StringHashMatchesJoaat(reinterpret_cast<std::uintptr_t>(&probe_fake::CaseSensitiveHash), &why) &&
+          !why.empty());
+    CHECK(!probes::StringHashMatchesJoaat(reinterpret_cast<std::uintptr_t>(&probe_fake::Crashes), &why));
+    CHECK(!probes::StringHashMatchesJoaat(0, &why));
+}
+
+static GameProfile* FindGta6Xbox(std::vector<std::unique_ptr<GameProfile>>& v) {
+    for (auto& p : v)
+        if (std::string_view(p->Name()).find("Xbox") != std::string_view::npos) return p.get();
+    return nullptr;
+}
+
+TEST(gta6_profiles_scan_targets_all_parse) {
+    auto profiles = CreateGta6Profiles();
+    CHECK(FindGta6Xbox(profiles) != nullptr);
+    std::size_t n = 0;
+    for (auto& p : profiles)
+        for (const auto& t : p->ScanTargets())
+            for (const auto& c : t.candidates) {
+                ++n;
+                bool ok = scan::Pattern::Parse(c.pattern).has_value();
+                CHECK(ok);
+                if (!ok) printf("  bad pattern in %.*s\n", int(t.name.size()), t.name.data());
+            }
+    CHECK(n >= 6);
+}
+
+TEST(gta6_xbox_profile_matches_exe_and_fails_closed) {
+    auto profiles = CreateGta6Profiles();
+    GameProfile* p = FindGta6Xbox(profiles);
+    if (!p) { CHECK(false); return; }
+    HostInfo host;
+    host.exeName = L"GAME_SCARLETT_MASTER.EXE";
+    CHECK(p->Matches(host));
+    host.exeName = L"GTA6.exe";
+    CHECK(!p->Matches(host));
+    CHECK(!p->InstallTick([] {}));  // no tick source known: plugins never start
+    Invoker inv([](std::uint64_t) { return NativeTarget{}; });
+    CHECK(p->QueryMode(inv) == GameMode::Unknown);  // fail closed
+}
+
+// ------------------------------------------------------------------ callbacks (ABI 1.1 ticks, keyboard)
+namespace cb {
+std::vector<int> g_order;
+void A(void* u) { g_order.push_back(*static_cast<int*>(u)); }
+void Faulty(void*) { *static_cast<volatile int*>(nullptr) = 1; }
+void Key(std::uint32_t vk, int down, void* u) {
+    auto* log = static_cast<std::vector<std::uint32_t>*>(u);
+    log->push_back(vk * 2 + static_cast<std::uint32_t>(down));
+}
+}  // namespace cb
+
+TEST(callback_list_runs_in_order_isolates_faults_and_removes_by_owner) {
+    CallbackList<> ticks;
+    int one = 1, two = 2, three = 3;
+    int ownerA = 0, ownerB = 0;
+    ticks.Add(&ownerA, cb::A, &one);
+    ticks.Add(&ownerB, cb::Faulty, nullptr);
+    ticks.Add(&ownerB, cb::A, &two);
+    ticks.Add(&ownerA, cb::A, &three);
+    cb::g_order.clear();
+    ticks.Run();
+    CHECK((cb::g_order == std::vector<int>{1, 2, 3}));
+    CHECK(ticks.FaultCount() == 1 && ticks.Size() == 3);  // the faulting one is dropped
+    ticks.RemoveOwner(&ownerA);
+    cb::g_order.clear();
+    ticks.Run();
+    CHECK((cb::g_order == std::vector<int>{2}) && ticks.Size() == 1);
+    CHECK(!ticks.Add(&ownerA, nullptr, nullptr));
+}
+
+TEST(key_message_translation) {
+    auto d = TranslateKeyMessage(WM_KEYDOWN, 'A', 0);
+    CHECK(d && d->vk == 'A' && d->down);
+    auto u = TranslateKeyMessage(WM_KEYUP, VK_F5, 0xC0000001);
+    CHECK(u && u->vk == VK_F5 && !u->down);
+    auto s = TranslateKeyMessage(WM_SYSKEYDOWN, VK_MENU, 0);
+    CHECK(s && s->vk == VK_MENU && s->down);
+    CHECK(!TranslateKeyMessage(WM_MOUSEMOVE, 0, 0));
+    CHECK(!TranslateKeyMessage(WM_KEYDOWN, 0, 0));  // vk 0 is not a key
+}
+
+TEST(keyboard_dispatch_passes_vk_and_state) {
+    CallbackList<std::uint32_t, int> keys;
+    std::vector<std::uint32_t> log;
+    int owner = 0;
+    keys.Add(&owner, cb::Key, &log);
+    keys.Run(std::uint32_t{'K'}, 1);
+    keys.Run(std::uint32_t{'K'}, 0);
+    CHECK((log == std::vector<std::uint32_t>{'K' * 2 + 1, 'K' * 2}));
+}
+
+TEST(callback_list_wait_idle_waits_out_a_run_in_progress) {
+    CallbackList<std::uint32_t, int> keys;
+    static std::atomic<int> entered{0}, release{0};
+    entered = 0;
+    release = 0;
+    int owner = 0;
+    keys.Add(&owner, [](std::uint32_t, int, void*) {
+        entered = 1;
+        while (!release.load()) Sleep(1);
+    }, nullptr);
+    CHECK(keys.WaitIdle(0));  // nothing running
+    std::thread window([&] { keys.Run(std::uint32_t{'K'}, 1); });
+    while (!entered.load()) Sleep(1);
+    keys.RemoveOwner(&owner);
+    CHECK(!keys.WaitIdle(30));  // the snapshot taken before the removal is still being called
+    release = 1;
+    CHECK(keys.WaitIdle(5000));
+    window.join();
+    CHECK(keys.Size() == 0);
+}
+
+// ------------------------------------------------------------------ hot reload
+namespace {
+reload::DirEntry Ent(const wchar_t* name, std::uint64_t size, std::uint64_t t) { return {name, {size, t}}; }
+}  // namespace
+
+TEST(hot_reload_watcher_reports_settled_changes_until_committed) {
+    using K = reload::Watcher::Kind;
+    reload::Watcher w(750);
+    w.Prime({Ent(L"a.asi", 10, 1), Ent(L"b.asi", 20, 1)});
+    CHECK(w.Update({Ent(L"a.asi", 10, 1), Ent(L"b.asi", 20, 1)}, 1000).empty());
+
+    // a.asi is rebuilt: first seen at 1000, still being written at 1500, settled from 1500.
+    CHECK(w.Update({Ent(L"A.ASI", 5, 2), Ent(L"b.asi", 20, 1)}, 1000).empty());
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 1500).empty());
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 2000).empty());
+    auto c = w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 2250);
+    CHECK(c.size() == 1 && c[0].kind == K::Changed && c[0].name == L"a.asi" && c[0].stamp.size == 11);
+    // Not committed (say the copy failed): reported again.
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 2750).size() == 1);
+    w.Commit(L"a.asi", reload::FileStamp{11, 3});
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 3000).empty());
+
+    // A new file and a deleted one.
+    w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 4000);
+    c = w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 4750);
+    CHECK(c.size() == 2);
+    bool added = false, removed = false;
+    for (auto& x : c) {
+        added |= x.kind == K::Added && x.name == L"c.asi";
+        removed |= x.kind == K::Removed && x.name == L"b.asi";
+    }
+    CHECK(added && removed);
+    w.Commit(L"c.asi", reload::FileStamp{7, 4});
+    w.Commit(L"b.asi", std::nullopt);
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 5000).empty());
+
+    // A file that comes back as it was before it settled away is no change.
+    w.Update({Ent(L"c.asi", 7, 4)}, 6000);
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 6200).empty());
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 9000).empty());
+}
+
+TEST(hot_reload_redirects_only_paths_in_a_copy_folder) {
+    const std::wstring root = L"C:\\Temp\\shvi-plugins", src = L"D:\\Game\\shvi\\plugins";
+    auto r = reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\1234-7\\sample.asi", root, src);
+    CHECK(r && *r == L"D:\\Game\\shvi\\plugins\\sample.asi");
+    r = reload::RedirectPath(L"c:\\temp\\SHVI-PLUGINS\\1-1\\x.asi", root, src);
+    CHECK(r && *r == L"D:\\Game\\shvi\\plugins\\x.asi");
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins-other\\1-1\\x.asi", root, src));
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\x.asi", root, src));        // no copy folder
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\1-1\\sub\\x.asi", root, src));
+    CHECK(!reload::RedirectPath(L"C:\\Windows\\System32\\kernel32.dll", root, src));
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\1-1\\x.asi", L"", src));
+}
+
+TEST(hot_reload_module_name_truncates_like_windows) {
+    wchar_t w[8];
+    SetLastError(0);
+    CHECK(reload::CopyModuleName(std::wstring(L"C:\\a.asi"), w, 8) == 8);  // 8 chars do not fit in 8
+    CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER && std::wstring(w) == L"C:\\a.as");
+    CHECK(reload::CopyModuleName(std::wstring(L"C:\\a.as"), w, 8) == 7 && std::wstring(w) == L"C:\\a.as");
+    char a[4];
+    CHECK(reload::CopyModuleName(std::string("abcdef"), a, 4) == 4 && std::string(a) == "abc");
+    CHECK(reload::CopyModuleName(std::string("abc"), a, 0) == 0);
+}
+
+// ------------------------------------------------------------------ ped_create (ABI 1.12)
+namespace {
+// A fake game: the task finishes `finishAfter` waits after the request; refuse = no ped; ownerAfter = waits until
+// a tick that follows an owning script.
+struct FakePed {
+    int ownerAfter = 0, finishAfter = 2, waits = 0, pins = 0, unpins = 0, visible = 0, starts = 0;
+    bool refuse = false, canPin = true, fiber = true, blocked = false, supported = true;
+    std::uint64_t now = 0, startedAt = 0;
+    int startNotReady = 0;
+    std::vector<std::string> lines;
+    shvi::pedcreate::Ops Ops() {
+        shvi::pedcreate::Ops o;
+        o.blocked = [this] { return blocked; };
+        o.inFiber = [this] { return fiber; };
+        o.supported = [this] { return supported; };
+        o.ownerTick = [this] { return waits >= ownerAfter ? SHVI_OK : SHVI_E_NOT_READY; };
+        o.start = [this](std::uint64_t, float, float, float, float, std::uint64_t* t) {
+            if (startNotReady > 0) { --startNotReady; return SHVI_E_NOT_READY; }
+            ++starts;
+            startedAt = waits;
+            *t = 0x1000;
+            return SHVI_OK;
+        };
+        o.pin = [this](std::uint64_t, std::uint64_t* p) { if (!canPin) return SHVI_E_INVALID_ARG; ++pins; *p = 3; return SHVI_OK; };
+        o.unpin = [this](std::uint64_t) { ++unpins; return SHVI_OK; };
+        o.isCompleted = [this](std::uint64_t, std::int32_t* d) {
+            *d = starts && waits - startedAt >= static_cast<std::uint64_t>(finishAfter);
+            return SHVI_OK;
+        };
+        o.readTask = [this](std::uint64_t, std::int32_t* s, std::uint64_t ref[2]) {
+            const bool done = starts && waits - startedAt >= static_cast<std::uint64_t>(finishAfter);
+            *s = done ? 5 : 1;
+            ref[0] = done && !refuse ? 0xABCD : 0;
+            ref[1] = done && !refuse ? 0x7 : 0;
+            return SHVI_OK;
+        };
+        o.setVisible = [this](const std::uint64_t*) { ++visible; };
+        o.wait = [this](std::uint32_t) { ++waits; now += 16; };
+        o.nowMs = [this] { return now; };
+        o.log = [this](const std::string& m) { lines.push_back(m); };
+        return o;
+    }
+};
+}  // namespace
+
+TEST(ped_create_waits_pins_and_shows_the_ped) {
+    FakePed f;
+    shvi_entity_ref ped{};
+    CHECK(shvi::pedcreate::Run(f.Ops(), 0x6B13B6B43F959856ull, 1, 2, 3, 0.5f, 0, &ped) == SHVI_OK);
+    CHECK(ped.lo == 0xABCD && ped.hi == 7);
+    CHECK(f.pins == 1 && f.unpins == 1 && f.visible == 1 && f.waits == 2);
+    CHECK(f.lines.size() == 1 && f.lines[0].find("6B13B6B43F959856") != std::string::npos && f.lines[0].find("2 frames") != std::string::npos);
+}
+
+TEST(ped_create_gates_before_it_touches_the_game) {
+    FakePed f;
+    shvi_entity_ref ped{};
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, 0, 0, 0, 0, 0, nullptr) == SHVI_E_INVALID_ARG);
+    CHECK(shvi::pedcreate::Run(f.Ops(), 0, 0, 0, 0, 0, 0, &ped) == SHVI_E_INVALID_ARG);
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, NAN, 0, 0, 0, 0, &ped) == SHVI_E_INVALID_ARG);
+    f.fiber = false;  // a tick callback
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, 0, 0, 0, 0, 0, &ped) == SHVI_E_NOT_READY);
+    f.fiber = true;
+    f.supported = false;
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, 0, 0, 0, 0, 0, &ped) == SHVI_E_UNSUPPORTED);
+    f.blocked = true;
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, 0, 0, 0, 0, 0, &ped) == SHVI_E_BLOCKED);
+    CHECK(f.starts == 0 && f.pins == 0 && f.waits == 0);
+}
+
+TEST(ped_create_waits_for_an_owner_tick_and_gives_up_at_the_timeout) {
+    FakePed f;
+    shvi_entity_ref ped{};
+    f.ownerAfter = 5;
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, 0, 0, 0, 0, 0, &ped) == SHVI_OK && f.waits == 5 + 2);
+    FakePed g;
+    g.ownerAfter = 1000000;
+    CHECK(shvi::pedcreate::Run(g.Ops(), 1, 0, 0, 0, 0, 160, &ped) == SHVI_E_NOT_READY);
+    CHECK(g.starts == 0 && g.waits == 10 && g.pins == 0);
+    FakePed h;  // the wrapper finds the script on this tick unfit: wait and ask again
+    h.startNotReady = 3;
+    CHECK(shvi::pedcreate::Run(h.Ops(), 1, 0, 0, 0, 0, 0, &ped) == SHVI_OK);
+    CHECK(h.starts == 1 && h.waits == 3 + 2);
+}
+
+TEST(ped_create_never_unpins_a_running_task) {
+    FakePed f;
+    shvi_entity_ref ped{};
+    f.finishAfter = 1000000;
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, 0, 0, 0, 0, 320, &ped) == SHVI_E_FAILED);
+    CHECK(f.pins == 1 && f.unpins == 0 && f.visible == 0 && ped.lo == 0 && ped.hi == 0);
+    CHECK(f.lines.back().find("stays pinned") != std::string::npos);
+}
+
+TEST(ped_create_reports_a_refusal_and_a_failed_pin) {
+    FakePed f;
+    shvi_entity_ref ped{};
+    f.refuse = true;
+    CHECK(shvi::pedcreate::Run(f.Ops(), 1, 0, 0, 0, 0, 0, &ped) == SHVI_E_FAILED);
+    CHECK(f.unpins == 1 && f.visible == 0 && ped.lo == 0);  // finished, so it is released
+    CHECK(f.lines.back().find("refused") != std::string::npos);
+    FakePed g;
+    g.canPin = false;
+    CHECK(shvi::pedcreate::Run(g.Ops(), 1, 0, 0, 0, 0, 0, &ped) == SHVI_E_FAILED && g.unpins == 0 && g.waits == 0);
+}
+
+// ------------------------------------------------------------------ input_block (ABI 1.11)
+TEST(input_block_collects_a_tick_and_holds_it_until_the_next) {
+    input::BlockState s;
+    const std::uint64_t t = 1'000'000;
+    s.Request(SHVI_INPUT_BLOCK_KEYBOARD);
+    CHECK(!s.Blocks(input::kBlockKeyboard, t));  // nothing until the tick ends
+    s.Request(SHVI_INPUT_BLOCK_PAD_NAV);
+    s.Request(0x80);  // unknown bits are dropped
+    CHECK(s.Pending() == (SHVI_INPUT_BLOCK_KEYBOARD | SHVI_INPUT_BLOCK_PAD_NAV));
+    s.Publish(t);
+    CHECK(s.Pending() == 0);
+    CHECK(s.Blocks(input::kBlockKeyboard, t) && s.Blocks(input::kBlockPadNav, t + 16));
+    s.Request(SHVI_INPUT_BLOCK_PAD_NAV);  // next tick: only the pad
+    s.Publish(t + 16);
+    CHECK(!s.Blocks(input::kBlockKeyboard, t + 20) && s.Blocks(input::kBlockPadNav, t + 20));
+    s.Publish(t + 33);  // a tick where nobody asked: the block ends
+    CHECK(!s.Blocks(input::kBlockPadNav, t + 34));
+}
+
+TEST(input_block_lapses_when_ticks_stop) {
+    input::BlockState s;
+    const std::uint64_t t = 5'000;
+    s.Request(input::kBlockAll);
+    s.Publish(t);
+    CHECK(s.Blocks(input::kBlockKeyboard, t + input::BlockState::kLapseMs - 1));
+    CHECK(!s.Blocks(input::kBlockKeyboard, t + input::BlockState::kLapseMs));  // no tick for 500 ms: lapsed
+    CHECK(!s.Blocks(input::kBlockPadNav, t + 60'000));
+    CHECK(!s.Blocks(input::kBlockKeyboard, t - 1));  // a clock behind the publish never blocks
+    s.Request(input::kBlockKeyboard);
+    s.Publish(t + 70'000);  // ticks resume and the plugin asks again
+    CHECK(s.Blocks(input::kBlockKeyboard, t + 70'001));
+    s.Request(input::kBlockKeyboard);
+    s.Clear();  // gate closed or guard latched: off at once, and the pending request is gone
+    CHECK(!s.Blocks(input::kBlockKeyboard, t + 70'002) && s.Pending() == 0);
+}
+
+// The real hooks in this process: no keys or pads to press here, so only that they go in and that
+// callers still get answers with a block on and off.
+TEST(input_block_hooks_install_and_pass_through) {
+    using StateFn = DWORD(WINAPI*)(DWORD, void*);
+    CHECK(input::Install() == input::kBlockAll);
+    CHECK(input::Install() == input::Supported());  // once only
+    auto key = reinterpret_cast<const std::uint8_t*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState"));
+    CHECK(key && key[0] == 0xE9);  // MinHook's jump
+    auto pad = reinterpret_cast<StateFn>(GetProcAddress(GetModuleHandleW(L"xinput1_4.dll"), "XInputGetState"));
+    unsigned char st[64] = {};
+    input::State().Request(input::kBlockAll);
+    input::State().Publish(GetTickCount64());
+    CHECK(GetAsyncKeyState(VK_F24) == 0);
+    DWORD rc = pad ? pad(0, st) : 1;
+    CHECK(rc == ERROR_SUCCESS || rc == ERROR_DEVICE_NOT_CONNECTED);
+    input::State().Clear();
+    CHECK(GetAsyncKeyState(VK_F24) == 0);
+}
+
+// ------------------------------------------------------------------ denylist
+TEST(denylist_parse_and_invoker_enforcement) {
+    Denylist dl;
+    std::size_t bad = 0;
+    CHECK(dl.Parse("; network money natives\n0x1\n  0x0000000000000002 # trailing\nnonsense\n", &bad) == 2 &&
+          bad == 1);
+    CHECK(dl.Contains(1) && dl.Contains(2) && !dl.Contains(3));
+    Invoker inv = MakeInvoker();
+    inv.SetDenylist(&dl);
+    CHECK(inv.Invoke<int>(1, 40, 2) == 0 && inv.LastCallFailed() && inv.DeniedCount() == 1);
+    CHECK(inv.InvokeUnchecked<int>(1, 40, 2) == 42);  // guard probes bypass it
+    Crossmap cm;
+    cm.Parse("0xAAAA 0x1\n");
+    inv.SetCrossmap(&cm);
+    CHECK(inv.Invoke<int>(0xAAAA, 1, 1) == 0 && inv.DeniedCount() == 2);  // old hash of a denied native
+    CHECK(inv.Invoke<float>(2, 3.0f) == 0.0f && inv.DeniedCount() == 3);
+}
+
+// ------------------------------------------------------------------ GTA VI mode classifier + tick gate
+TEST(gta6_mode_classifier_is_fail_closed) {
+    using namespace gta6;
+    CHECK(ClassifyMode(false, 0, 0) == GameMode::Unknown);                                // no object yet
+    CHECK(ClassifyMode(true, 0, kStoryMode) == GameMode::Unknown);                        // no mode yet
+    CHECK(ClassifyMode(true, kDefaultGameMode, kStoryMode) == GameMode::Unknown);         // loading
+    CHECK(ClassifyMode(true, kStoryMode, kStoryMode) == GameMode::Offline);               // story boot
+    CHECK(kStoryMode == 0x5B5EEFFEu && kStoryMode == Joaat("Story000"));                  // the value seen in the world
+    CHECK(ClassifyMode(true, kStoryModeDefault, kStoryModeDefault) == GameMode::Offline); // the derived default
+    CHECK(ClassifyMode(true, kStoryMode, kStoryModeDefault) == GameMode::Unknown);        // mixed: not settled
+    CHECK(ClassifyMode(true, kStoryMode, kOtherContentModes[0]) == GameMode::Transition); // switching content
+    for (auto m : kOtherContentModes) CHECK(ClassifyMode(true, m, m) == GameMode::Transition);
+    CHECK(ClassifyMode(true, 0x12345678u, 0x12345678u) == GameMode::Unknown);             // unseen value
+    CHECK(ClassifyMode(true, kStoryMode, 0x12345678u) == GameMode::Unknown);
+}
+
+TEST(gta6_tick_gate_once_per_frame_on_one_thread) {
+    gta6::TickGate g(4000);  // 4 ms minimum spacing, in microseconds
+    CHECK(g.Allow(7, 0));          // first call pins thread 7
+    CHECK(!g.Allow(7, 1000));      // second update group in the same frame
+    CHECK(g.Allow(7, 16000));      // next frame
+    CHECK(!g.Allow(9, 40000));     // another thread, while 7 is still active
+    CHECK(g.Allow(7, 40000));
+    CHECK(!g.Allow(9, 200000));    // 7 quiet for 160 ms: not long enough
+    CHECK(g.Allow(9, 300000));     // quiet for 260 ms: the pin moves to 9
+    CHECK(g.Thread() == 9 && g.Repins() == 1);
+    CHECK(!g.Allow(7, 310000));    // and 7 is now the other thread
+    CHECK(g.Allow(9, 320000));
+}
+
+// ------------------------------------------------------------------ SDK UI: menu model, layout, input, GTA V backend
+namespace uit {
+bool g_flag = false;
+int g_presses = 0;
+}  // namespace uit
+
+static shvi::ui::Menu MakeDemoMenu(bool* toggle, int* count, float* scale, int* choice) {
+    using namespace shvi::ui;
+    Menu m("OPTIONS");
+    Page& root = m.Root();
+    Page& sub = m.AddPage("SETTINGS");
+    root.Button("Press me", [] { ++uit::g_presses; });
+    root.Toggle("Show labels", toggle);
+    root.Int("Count", count, 0, 10, 2);
+    root.Float("Scale", scale, 0.2f, 1.0f, 0.1f);
+    root.Choice("Colour", choice, {"Red", "Green", "Blue"});
+    root.Submenu("Settings", sub);
+    for (int i = 0; i < 12; ++i) sub.Button("Item " + std::to_string(i), nullptr);
+    return m;
+}
+
+TEST(ui_menu_opens_navigates_and_wraps) {
+    using shvi::ui::Action;
+    bool t = false; int c = 0; float s = 0.5f; int ch = 0;
+    auto m = MakeDemoMenu(&t, &c, &s, &ch);
+    CHECK(!m.IsOpen());
+    m.Handle(Action::Down);                       // ignored while closed
+    CHECK(m.Cursor() == 0);
+    m.Handle(Action::Open);
+    CHECK(m.IsOpen() && m.Cursor() == 0);
+    m.Handle(Action::Up);                         // wraps to the last item
+    CHECK(m.Cursor() == 5);
+    m.Handle(Action::Down);                       // wraps back to the first
+    CHECK(m.Cursor() == 0);
+    m.Handle(Action::Select);
+    CHECK(uit::g_presses == 1);
+    m.Handle(Action::Open);                       // Open toggles: closes
+    CHECK(!m.IsOpen());
+}
+
+TEST(ui_menu_values_toggle_clamp_and_cycle) {
+    using shvi::ui::Action;
+    bool t = false; int c = 9; float s = 0.95f; int ch = 2;
+    auto m = MakeDemoMenu(&t, &c, &s, &ch);
+    m.Handle(Action::Open);
+    m.Handle(Action::Down);  // Toggle
+    m.Handle(Action::Select);
+    CHECK(t);
+    m.Handle(Action::Right);  // Left/Right also flip a toggle
+    CHECK(!t);
+    m.Handle(Action::Down);  // Int 0..10 step 2
+    m.Handle(Action::Right);
+    CHECK(c == 10);           // clamped
+    m.Handle(Action::Left);
+    CHECK(c == 8);
+    m.Handle(Action::Down);  // Float 0.2..1.0 step 0.1
+    m.Handle(Action::Right);
+    CHECK(s == 1.0f);
+    m.Handle(Action::Down);  // Choice wraps
+    m.Handle(Action::Right);
+    CHECK(ch == 0);
+    m.Handle(Action::Left);
+    CHECK(ch == 2);
+}
+
+TEST(ui_menu_submenu_back_and_scroll_window) {
+    using shvi::ui::Action;
+    bool t = false; int c = 0; float s = 0.5f; int ch = 0;
+    auto m = MakeDemoMenu(&t, &c, &s, &ch);
+    m.Handle(Action::Open);
+    for (int i = 0; i < 5; ++i) m.Handle(Action::Down);
+    m.Handle(Action::Select);                     // enter SETTINGS
+    CHECK(m.Current().Title() == "SETTINGS" && m.Cursor() == 0);
+    shvi::ui::Style st;
+    st.maxVisible = 5;
+    for (int i = 0; i < 7; ++i) m.Handle(Action::Down);  // cursor 7
+    CHECK(m.Cursor() == 7 && m.ScrollTop(st) == 3);       // window [3, 8)
+    m.Handle(Action::Back);                       // back to root, cursor restored on the Submenu item
+    CHECK(m.Current().Title() == "OPTIONS" && m.Cursor() == 5 && m.IsOpen());
+    m.Handle(Action::Back);                       // Back at root closes
+    CHECK(!m.IsOpen());
+}
+
+TEST(ui_menu_layout_header_items_highlight_values_counter) {
+    using namespace shvi::ui;
+    bool t = true; int c = 4; float s = 0.5f; int ch = 1;
+    auto m = MakeDemoMenu(&t, &c, &s, &ch);
+    Style st;
+    CHECK(m.Layout(st).empty());                  // nothing while closed
+    m.Handle(Action::Open);
+    m.Handle(Action::Down);                       // highlight the toggle
+    DrawList dl = m.Layout(st);
+    auto texts = [&](std::string_view s2) {
+        int n = 0;
+        for (auto& d : dl) n += d.kind == DrawCmd::Text && d.text == s2;
+        return n;
+    };
+    // title in the header, the root caption below it; a toggle is a switch (rects), not text
+    CHECK(texts("OPTIONS") == 1 && texts("MAIN MENU") == 1 && texts("Show labels") == 1 && texts("ON") == 0 && texts("OFF") == 0);
+    // unselected values carry no arrows; a submenu shows a chevron
+    CHECK(texts("4") == 1 && texts("0.50") == 1 && texts("Green") == 1 && texts(">") == 1);
+    CHECK(texts("2 / 6") == 1);
+    // header rect first, at the style origin
+    CHECK(dl[0].kind == DrawCmd::Rect && dl[0].x == st.x && dl[0].y == st.y && dl[0].w == st.width);
+    // exactly one item row uses the highlight colour, and it's row 1 under header, stripe and sub-header
+    const float listTop = st.y + st.headerHeight + st.accentHeight + st.subHeight;
+    int hi = 0; float hiY = 0;
+    for (auto& d : dl)
+        if (d.kind == DrawCmd::Rect && d.color == st.highlight) { ++hi; hiY = d.y; }
+    CHECK(hi == 1 && hiY == listTop + st.itemHeight);
+    // the switch is on (on colour) and ends at the panel's inner edge
+    int on = 0;
+    for (auto& d : dl)
+        if (d.kind == DrawCmd::Rect && d.color == st.switchOn) { ++on; CHECK(std::fabs(d.x + d.w - (st.x + st.width - st.padX)) < 1e-6f); }
+    CHECK(on == 1);
+    // the selected slider shows arrows
+    m.Handle(Action::Down);
+    dl = m.Layout(st);
+    CHECK(texts("<  4  >") == 1);
+}
+
+TEST(ui_menu_sections_tags_hints_and_fitting) {
+    using namespace shvi::ui;
+    bool a = false, b = false;
+    Menu m("ROOT");
+    m.Root().Section("Group one").Toggle("First", &a).Tag("EXP", {200, 100, 0, 255}).Hint("first hint")
+        .Section("Group two").Toggle("A label far too long to fit in the menu panel at any sensible size, really", &b).Dim();
+    m.Handle(Action::Open);
+    m.Handle(Action::Down);                        // settles on the first selectable item and moves past the heading
+    CHECK(m.Cursor() == 3);
+    m.Handle(Action::Down);                        // wraps over the heading at index 0
+    CHECK(m.Cursor() == 1);
+    CHECK(m.Position() == std::make_pair(1, 2));
+    Style st;
+    DrawList dl = m.Layout(st);
+    auto has = [&](std::string_view s2) {
+        for (auto& d : dl) if (d.kind == DrawCmd::Text && d.text == s2) return true;
+        return false;
+    };
+    CHECK(has("Group one") && has("Group two") && has("EXP") && has("first hint"));
+    bool cut = false;
+    for (auto& d : dl)
+        if (d.kind == DrawCmd::Text && d.text.size() > 3 && d.text.compare(d.text.size() - 3, 3, "...") == 0 && d.text.rfind("A label", 0) == 0) {
+            cut = true;
+            CHECK(d.x + TextWidth(d.text, d.scale, d.font, st) <= st.x + st.width);
+            CHECK(d.color == st.textDim);
+        }
+    CHECK(cut);
+    CHECK(FitText("short", 1.0f, 0.3f, 0, st) == "short");
+    CHECK(TextWidth("WWW", 0.3f, 0, st) > TextWidth("iii", 0.3f, 0, st));
+    // a rebuilt menu returns to the same place
+    std::vector<int> path = m.Path();
+    Menu m2("ROOT");
+    m2.Root().Section("Group one").Toggle("First", &a).Section("Group two").Toggle("Second", &b);
+    m2.RestorePath(path);
+    CHECK(m2.Cursor() == 1);
+}
+
+TEST(ui_input_queue_maps_keys_across_threads) {
+    using namespace shvi::ui;
+    InputQueue q;  // default keys: F4 open, numpad / arrows, Enter, Backspace
+    std::thread th([&] {
+        InputQueue::OnKey(VK_F4, 1, &q);
+        InputQueue::OnKey(VK_F4, 0, &q);          // key-up is ignored
+        InputQueue::OnKey(VK_NUMPAD2, 1, &q);
+        InputQueue::OnKey(VK_UP, 1, &q);
+        InputQueue::OnKey('Q', 1, &q);            // unmapped
+        InputQueue::OnKey(VK_RETURN, 1, &q);
+        InputQueue::OnKey(VK_BACK, 1, &q);
+    });
+    th.join();
+    std::vector<Action> got;
+    for (Action a; (a = q.Pop()) != Action::None;) got.push_back(a);
+    CHECK((got == std::vector<Action>{Action::Open, Action::Down, Action::Up, Action::Select, Action::Back}));
+}
+
+namespace viui_fake {
+struct Call { std::uint64_t hash; std::vector<std::uint64_t> args; };
+std::vector<Call> calls;
+alignas(16) std::uint64_t ret[4];
+void Init(std::uint64_t h) { calls.push_back({h, {}}); }
+void Push(std::uint64_t v) { calls.back().args.push_back(v); }
+std::uint64_t* CallFn() { return ret; }
+float F(std::uint64_t u) { return shvi_u2f(u); }
+}  // namespace viui_fake
+
+TEST(ui_vi_backend_calls_engine_contract_names) {
+    using namespace shvi::ui;
+    namespace e = shvi::vi::engine;
+    shvi_api a{};
+    a.size = sizeof(a);
+    a.abi_major = SHVI_ABI_MAJOR;
+    a.native_init = viui_fake::Init;
+    a.native_push64 = viui_fake::Push;
+    a.native_call = viui_fake::CallFn;
+    shvi::api() = &a;
+    viui_fake::calls.clear();
+    shvi::vi::EngineBackend be;
+    DrawCmd r{DrawCmd::Rect};
+    r.x = 0.1f; r.y = 0.2f; r.w = 0.3f; r.h = 0.1f; r.color = {1, 2, 3, 4};
+    be.Draw(r);
+    auto& c0 = viui_fake::calls.at(0);
+    // top-left rect, colour packed 0xRRGGBBAA
+    CHECK(c0.hash == e::UI_DRAW_RECT && c0.args.size() == 5);
+    CHECK(viui_fake::F(c0.args[0]) == 0.1f && viui_fake::F(c0.args[1]) == 0.2f && viui_fake::F(c0.args[2]) == 0.3f);
+    CHECK(c0.args[4] == 0x01020304u);
+
+    viui_fake::calls.clear();
+    DrawCmd t{DrawCmd::Text};
+    t.text = "ON"; t.x = 0.5f; t.y = 0.3f; t.scale = 0.35f; t.font = 4; t.color = {255, 255, 255, 255};
+    t.align = Align::Right;
+    be.Draw(t);
+    auto& c1 = viui_fake::calls.at(0);
+    CHECK(viui_fake::calls.size() == 1 && c1.hash == e::UI_DRAW_TEXT && c1.args.size() == 7);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(c1.args.at(0)), "ON") == 0);
+    CHECK(viui_fake::F(c1.args[3]) == 0.35f && c1.args[4] == 4 && c1.args[5] == 0xFFFFFFFFu);
+    CHECK(c1.args[6] == 2);  // 0 left, 1 centre, 2 right
+
+    viui_fake::calls.clear();
+    shvi::vi::DisableMenuControls();
+    CHECK(viui_fake::calls.size() == 1 && viui_fake::calls[0].hash == e::UI_DISABLE_MENU_CONTROLS);
+    shvi::api() = nullptr;
+}
+
+TEST(sdk_engine_hash_matches_core) {
+    // Plugins name engine functions with the SDK copy; profiles bind with the core one.
+    for (const char* n : {"STRING_HASH", "UI_DRAW_RECT", "ui_draw_text", "a\\b", "\"Quoted\" tail"})
+        CHECK(shvi::sdk::EngineHash(n) == shvi::EngineHash(std::string_view(n)) &&
+              shvi_engine_hash(n) == shvi::EngineHash(std::string_view(n)));
+    CHECK(shvi_engine_hash("STRING_HASH") == shvi::EngineHash(std::string_view("STRING_HASH")));
+    static_assert(shvi::sdk::EngineHash("UI_DRAW_RECT") == shvi::EngineHash(std::string_view("UI_DRAW_RECT")));
+}
+
+// ------------------------------------------------------------------ GTA VI script runtime (Xbox build)
+namespace vs = shvi::gta6::script;
+
+TEST(vi_opcode_permutation_inverts_and_matches_engine_patcher) {
+    // The engine's own script patcher (0x143E09AB0) writes raw opcode 0xDC55 for a tail jump.
+    CHECK(vs::OpcodeCase(0xDC55, vs::kXboxOpcodeMul) == vs::kCaseTailJump);
+    CHECK(vs::RawOpcode(vs::kCaseTailJump, vs::kXboxOpcodeMul) == 0xDC55);
+    bool all = true;
+    for (std::uint32_t c = 0; c < vs::kCaseCount; ++c)
+        all = all && vs::OpcodeCase(vs::RawOpcode(static_cast<std::uint16_t>(c), vs::kXboxOpcodeMul),
+                                    vs::kXboxOpcodeMul) == c;
+    CHECK(all);
+}
+
+TEST(vi_operand_codec_matches_vm_and_engine_encoder) {
+    const auto& k = vs::kXboxKeys;
+    CHECK(vs::InverseMod256(0x6D) == 0x65);  // the VM multiplies by 0x6D, the patcher by 0x65 (101)
+    const std::uint64_t d = 0x0123456789ABCDEFull;
+    std::uint64_t e = vs::EncodeBlock(d, k.a, k.mul);
+    // byte 0 by the engine encoder's formula: (101 * d) ^ 0x85
+    CHECK((e & 0xFF) == ((0x65u * 0xEFu) & 0xFFu ^ 0x85u));
+    CHECK(((e >> 56) & 0xFF) == ((0x65u * 0x01u) & 0xFFu ^ 0xF2u));
+    CHECK(vs::DecodeBlock(e, k.a, k.mul) == d);
+    // the VM's decode, byte 3: ((b ^ 0xB6) * 0x6D) & 0xFF
+    std::uint64_t raw = 0x00000000AB000000ull;
+    CHECK(((vs::DecodeBlock(raw, k.a, k.mul) >> 24) & 0xFF) == (((0xABu ^ 0xB6u) * 0x6Du) & 0xFFu));
+    CHECK(vs::DecodeBlock(vs::EncodeBlock(d, k.b, k.mul), k.b, k.mul) == d);
+}
+
+TEST(vi_tail_jump_encodes_like_engine_patcher) {
+    const std::uint64_t prog = 0x000002A1'2345'6780ull;
+    const std::uint32_t off = 0x1234;
+    auto j = vs::EncodeTailJump(prog, off, true, vs::kXboxKeys, vs::kXboxOpcodeMul);
+    CHECK(j[0] == 0x55 && j[1] == 0xDC);
+    const std::uint8_t ka[8] = {0x85, 0x94, 0xA7, 0xB6, 0xC1, 0xD0, 0xE3, 0xF2};
+    const std::uint8_t kb[4] = {0x0D, 0x1C, 0x2F, 0x3E};
+    bool same = true;
+    for (int i = 0; i < 8; ++i)
+        same = same && j[2 + i] == static_cast<std::uint8_t>((101 * static_cast<std::uint8_t>(prog >> (8 * i))) ^ ka[i]);
+    for (int i = 0; i < 4; ++i)
+        same = same && j[10 + i] == static_cast<std::uint8_t>((101 * static_cast<std::uint8_t>(off >> (8 * i))) ^ kb[i]);
+    CHECK(same);
+    auto back = vs::DecodeTailJump(j.data(), true, vs::kXboxKeys, vs::kXboxOpcodeMul);
+    CHECK(back && back->program == prog && back->codeOffset == off);
+    // unobfuscated programs get raw 505 and plain operands
+    auto p = vs::EncodeTailJump(prog, off, false, vs::kXboxKeys, vs::kXboxOpcodeMul);
+    CHECK(p[0] == 0xF9 && p[1] == 0x01 && p[2] == 0x80 && p[10] == 0x34 && p[11] == 0x12);
+    CHECK(!vs::DecodeTailJump(p.data(), true, vs::kXboxKeys, vs::kXboxOpcodeMul));  // wrong mode: not a jump
+}
+
+TEST(vi_case_lengths_and_kinds_match_the_vm) {
+    bool inRange = true;
+    for (std::uint32_t c = 0; c < vs::kCaseCount; ++c)
+        inRange = inRange && vs::kCaseLength[c] >= 2 && vs::kCaseLength[c] <= vs::kMaxInstructionLength;
+    CHECK(inRange);
+    // Anchors read straight from the VM cases.
+    CHECK(vs::kCaseLength[vs::kCaseNativeCall] == 8 && vs::kCaseKind[vs::kCaseNativeCall] == vs::CaseKind::Native);
+    CHECK(vs::kCaseLength[vs::kCaseTailJump] == vs::kTailJumpSize);  // what the engine patcher writes
+    CHECK(vs::kCaseKind[vs::kCaseTailJump] == vs::CaseKind::TailJump);
+    CHECK(vs::kCaseLength[48] == 10);                                  // push u64 immediate
+    CHECK(vs::kCaseLength[489] == 14 && vs::kCaseLength[50] == 18);   // push 3 floats, push 4 x i32
+    CHECK(vs::kCaseLength[vs::kCaseCallFar] == 7 && vs::kCaseLength[vs::kCaseCallFarShort] == 5);
+    CHECK(vs::kCaseKind[vs::kCaseReturn] == vs::CaseKind::Return && vs::kCaseLength[146] == 3);
+    CHECK(vs::kCaseKind[vs::kCaseSwitch] == vs::CaseKind::Switch && vs::kCaseLength[vs::kCaseSwitch] == 10);
+    CHECK(vs::kCaseKind[vs::kCaseCastProgramType] == vs::CaseKind::Seq);  // not a call
+    // Every branch is opcode + its relative offset, nothing else.
+    int branches = 0, shortOnes = 0;
+    bool shape = true;
+    for (std::uint16_t c = 0; c < vs::kCaseCount; ++c) {
+        auto w = vs::BranchImmBytes(c);
+        if (!w) continue;
+        ++branches;
+        shortOnes += (w == 1);
+        shape = shape && vs::kCaseLength[c] == 2 + w;
+    }
+    CHECK(shape && branches == 40 && shortOnes == 3);
+}
+
+TEST(vi_decoder_walks_engine_encoded_code_and_patched_entry) {
+    const auto& k = vs::kXboxKeys;
+    const auto mul = vs::kXboxOpcodeMul;
+    std::vector<std::uint8_t> code;
+    auto emit = [&](std::uint16_t c, std::uint64_t a, std::uint64_t b = 0) {
+        std::uint8_t buf[18] = {};
+        std::uint16_t raw = vs::RawOpcode(c, mul);
+        std::uint64_t ea = vs::EncodeBlock(a, k.a, k.mul), eb = vs::EncodeBlock(b, k.b, k.mul);
+        std::memcpy(buf, &raw, 2);
+        std::memcpy(buf + 2, &ea, 8);
+        std::memcpy(buf + 10, &eb, 8);
+        code.insert(code.end(), buf, buf + vs::kCaseLength[c]);  // keys run past the instruction: truncate
+    };
+    // A small function: load local, branch-if-false (i8) over a push, native call, return.
+    emit(1, 0x02);                               // 0:  len 3
+    emit(160, static_cast<std::uint8_t>(11));    // 3:  len 3, target = 3 + 2 + 11 = 16
+    emit(48, 0x1122334455667788ull);             // 6:  len 10
+    emit(vs::kCaseNativeCall, 0x0102'00ABCDEFull);  // 16: handler offset 0xABCDEF, argc 2, retc 1
+    emit(vs::kCaseJump, static_cast<std::uint32_t>(-23));  // 24: len 6, target = 24 + 2 - 23 = 3
+    emit(vs::kCaseReturn, 0);                    // 30
+    std::vector<std::uint32_t> offs;
+    std::vector<vs::Instruction> ins;
+    for (std::uint32_t o = 0; o < code.size();) {
+        auto i = vs::DecodeAt(code.data(), code.size(), o, true, k, mul);
+        if (!i) break;
+        ins.push_back(*i);
+        offs.push_back(o);
+        o += i->length;
+    }
+    CHECK((offs == std::vector<std::uint32_t>{0, 3, 6, 16, 24, 30}) && code.size() == 32);
+    CHECK(ins[0].caseId == 1 && ins[0].a == 0x02);
+    CHECK(ins[1].kind == vs::CaseKind::Branch && ins[1].Target() == 16);
+    CHECK(ins[2].a == 0x1122334455667788ull);
+    CHECK(ins[3].kind == vs::CaseKind::Native && (ins[3].a & 0xFFFFFFFF) == 0xABCDEF && ((ins[3].a >> 32) & 0xFF) == 2 &&
+          ((ins[3].a >> 40) & 0xFF) == 1);
+    CHECK(ins[4].Target() == 3 && ins[5].kind == vs::CaseKind::Return && !ins[5].Target());
+    CHECK(!vs::DecodeAt(code.data(), code.size() - 1, 30, true, k, mul));  // truncated instruction
+    // The engine patcher overwrites the entry with a tail jump: the walk sees one 14-byte TailJump.
+    auto tj = vs::EncodeTailJump(0x2A0'0000'1000ull, 0x40, true, k, mul);
+    std::vector<std::uint8_t> patched = code;
+    std::memcpy(patched.data(), tj.data(), tj.size());
+    auto t = vs::DecodeAt(patched.data(), patched.size(), 0, true, k, mul);
+    CHECK(t && t->kind == vs::CaseKind::TailJump && t->length == 14 && t->a == 0x2A0'0000'1000ull && t->b == 0x40);
+    // Unobfuscated program: raw case numbers, plain operands.
+    std::uint8_t plain[3] = {160, 0, 0xFE};
+    auto u = vs::DecodeAt(plain, 3, 0, false, k, mul);
+    CHECK(u && u->kind == vs::CaseKind::Branch && u->Target() == 0);
+}
+
+// Engine-encoded instructions, for the walker tests (same encoding as above).
+static std::vector<std::uint8_t> EncodeProgram(const std::vector<std::pair<int, std::uint64_t>>& ins) {
+    const auto& k = vs::kXboxKeys;
+    std::vector<std::uint8_t> code;
+    for (auto [c, a] : ins) {
+        std::uint8_t buf[18] = {};
+        std::uint16_t raw = vs::RawOpcode(static_cast<std::uint16_t>(c), vs::kXboxOpcodeMul);
+        std::uint64_t ea = vs::EncodeBlock(a, k.a, k.mul), eb = vs::EncodeBlock(0, k.b, k.mul);
+        std::memcpy(buf, &raw, 2);
+        std::memcpy(buf + 2, &ea, 8);
+        std::memcpy(buf + 10, &eb, 8);
+        code.insert(code.end(), buf, buf + vs::kCaseLength[c]);
+    }
+    return code;
+}
+
+TEST(vi_walker_decodes_linearly_and_resyncs) {
+    auto code = EncodeProgram({{1, 2}, {48, 0x1122334455667788ull}, {vs::kCaseNativeCall, 0x0302'0000'1234ull},
+                               {vs::kCaseReturn, 0}});
+    std::vector<std::uint32_t> offs;
+    auto st = vs::Walk(code.data(), code.size(), 0, true, vs::kXboxKeys, vs::kXboxOpcodeMul,
+                       [&](const vs::Instruction& i) { offs.push_back(i.offset); return true; });
+    CHECK((offs == std::vector<std::uint32_t>{0, 3, 13, 21}) && st.instructions == 4 && st.resyncs == 0);
+    CHECK(st.end == code.size());
+    // Junk in front: an opcode word that decodes to a case >= 530 is skipped 2 bytes at a time.
+    std::uint16_t bad = vs::RawOpcode(600, vs::kXboxOpcodeMul);
+    std::vector<std::uint8_t> junk(4);
+    std::memcpy(junk.data(), &bad, 2);
+    std::memcpy(junk.data() + 2, &bad, 2);
+    junk.insert(junk.end(), code.begin(), code.end());
+    offs.clear();
+    st = vs::Walk(junk.data(), junk.size(), 0, true, vs::kXboxKeys, vs::kXboxOpcodeMul,
+                  [&](const vs::Instruction& i) { offs.push_back(i.offset); return true; });
+    CHECK(st.resyncs == 2 && offs.size() == 4 && offs[0] == 4);
+    // The callback can stop the walk.
+    st = vs::Walk(code.data(), code.size(), 0, true, vs::kXboxKeys, vs::kXboxOpcodeMul,
+                  [&](const vs::Instruction& i) { return i.caseId != 48; });
+    CHECK(st.instructions == 2 && st.end == 3);
+}
+
+TEST(vi_native_census_collects_case_139_operands) {
+    auto code = EncodeProgram({{vs::kCaseNativeCall, 0x0102'0045'6780ull}, {1, 0},
+                               {vs::kCaseNativeCall, 0x0003'03BC'94F0ull}, {vs::kCaseReturn, 0}});
+    std::vector<vs::NativeCall> calls;
+    auto st = vs::ForEachNativeCall(code.data(), code.size(), true, vs::kXboxKeys, vs::kXboxOpcodeMul,
+                                    [&](const vs::NativeCall& c) { calls.push_back(c); });
+    CHECK(st.resyncs == 0 && calls.size() == 2);
+    CHECK(calls[0].site == 0 && calls[0].handlerOffset == 0x00456780 && calls[0].argc == 2 && calls[0].retc == 1);
+    CHECK(calls[1].site == 11 && calls[1].handlerOffset == 0x03BC94F0 && calls[1].argc == 3 && calls[1].retc == 0);
+}
+
+TEST(vi_statics_follow_the_vm_import_lookup) {
+    // Root program R imports A (hash 0x2000) and B (0x9000), sorted by hash; entry 0 is R.
+    alignas(16) std::uint8_t root[0x200] = {}, modA[0x200] = {};
+    alignas(16) std::uint8_t imports[3 * vs::import::kStride] = {};
+    alignas(16) std::uint8_t statics[0x400] = {};
+    alignas(16) std::uint8_t thread[vs::thread::kBaseSize] = {};
+    auto p32 = [](std::uint8_t* b, std::size_t o, std::uint32_t v) { std::memcpy(b + o, &v, 4); };
+    auto p64 = [](std::uint8_t* b, std::size_t o, std::uint64_t v) { std::memcpy(b + o, &v, 8); };
+    p32(root, vs::program::kNameHash, 0x5000);
+    p32(root, vs::program::kImportCount, 3);
+    p64(root, vs::program::kImports, reinterpret_cast<std::uintptr_t>(imports));
+    p32(modA, vs::program::kNameHash, 0x2000);
+    auto entry = [&](int i, std::uintptr_t prog, std::uint32_t hash, std::uint32_t off) {
+        p64(imports, i * vs::import::kStride + vs::import::kProgram, prog);
+        p32(imports, i * vs::import::kStride + vs::import::kNameHash, hash);
+        p32(imports, i * vs::import::kStride + vs::import::kStaticOffset, off);
+    };
+    entry(0, reinterpret_cast<std::uintptr_t>(root), 0, 0);
+    entry(1, reinterpret_cast<std::uintptr_t>(modA), 0x2000, 0x100);
+    entry(2, 0, 0x9000, 0x300);
+    p64(thread, vs::thread::kStatics, reinterpret_cast<std::uintptr_t>(statics));
+    p64(thread, vs::thread::kRootProgram, reinterpret_cast<std::uintptr_t>(root));
+    auto t = reinterpret_cast<std::uintptr_t>(thread), s = reinterpret_cast<std::uintptr_t>(statics);
+    vs::ProgramView rv(reinterpret_cast<std::uintptr_t>(root));
+    CHECK(rv.FindImport(0x5000) == reinterpret_cast<std::uintptr_t>(imports));  // itself: entry 0
+    CHECK(rv.FindImport(0x9000) == reinterpret_cast<std::uintptr_t>(imports) + 2 * vs::import::kStride);
+    CHECK(rv.FindImport(0x4000) == 0);
+    CHECK(vs::StaticAddress(t, 0x5000, 8) == s + 8);
+    CHECK(vs::StaticAddress(t, 0x2000, 0x10) == s + 0x110);
+    CHECK(vs::StaticAddress(t, 0x9000, 0) == s + 0x300);
+    CHECK(vs::StaticAddress(t, 0x1234, 0) == 0);  // not imported by the root
+    p64(thread, vs::thread::kStatics, 0);
+    CHECK(vs::StaticAddress(t, 0x5000, 0) == 0);  // no static block
+}
+
+TEST(vi_handler_id_reads_the_self_identification_prologue) {
+    // Synthetic handler with the engine's shape (own bytes, made-up id):
+    //  0 push rsi | 1 sub rsp,20h | 5 cmp dword [rcx+10h],0 | 9 js +N | 11 ... body ... | cold: mov rax,[rcx];
+    //  mov rcx, imm64 ; mov [rax], rcx ; jmp back
+    std::vector<std::uint8_t> f = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x10, 0x00, 0x78, 0x00};
+    std::size_t js = 9;
+    for (int i = 0; i < 20; ++i) f.push_back(0x90);  // body
+    f.push_back(0xC3);
+    std::size_t cold = f.size();
+    f[js + 1] = static_cast<std::uint8_t>(cold - (js + 2));
+    const std::uint64_t id = 0x1B2FD25990E7ED74ull ^ 0x5555555555555555ull;
+    f.insert(f.end(), {0x48, 0x8B, 0x01, 0x48, 0xB9});
+    for (int i = 0; i < 8; ++i) f.push_back(static_cast<std::uint8_t>(id >> (8 * i)));
+    f.insert(f.end(), {0x48, 0x89, 0x08, 0xEB, 0x00});
+    CHECK(vs::HandlerId(f.data(), f.size()) == id);
+    // the register move between cmp and js that some handlers have (mov rsi, rcx)
+    std::vector<std::uint8_t> g = f;
+    g.insert(g.begin() + 9, {0x48, 0x89, 0xCE});
+    g[12 + 1] = static_cast<std::uint8_t>(cold + 3 - (12 + 2));
+    CHECK(vs::HandlerId(g.data(), g.size()) == id);
+    // not a handler: no argc test; truncated cold block
+    std::uint8_t plain[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0xC3};
+    CHECK(!vs::HandlerId(plain, sizeof plain));
+    CHECK(!vs::HandlerId(f.data(), f.size() - 10));
+}
+
+TEST(vi_handler_id_handles_long_register_saves) {
+    // Two pushes, a 4-byte stack allocation and three 6-byte spills put the guard at +0x18.
+    std::vector<std::uint8_t> shortSpills{0x56, 0x57, 0x48, 0x83, 0xEC, 0x60};
+    for (int disp : {0x20, 0x30, 0x40}) {
+        shortSpills.insert(shortSpills.end(), {0xC5, 0xF8, 0x29, 0x74, 0x24,
+                                              static_cast<std::uint8_t>(disp)});
+    }
+
+    // Three pushes, a 7-byte stack allocation and six 9-byte spills put it at +0x40.
+    std::vector<std::uint8_t> longSpills{0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0, 2, 0, 0};
+    for (int disp : {0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0}) {
+        longSpills.insert(longSpills.end(), {0xC5, 0x78, 0x29, 0x84, 0x24,
+                                            static_cast<std::uint8_t>(disp), 0, 0, 0});
+    }
+    const std::uint64_t id = 0x123456789ABCDEF0ull;
+    auto appendGuard = [id](std::vector<std::uint8_t>& f) {
+        f.insert(f.end(), {0x83, 0x79, 0x10, 0x00, 0x78, 0x01, 0xC3, 0x48, 0x8B, 0x01, 0x48, 0xB9});
+        for (int i = 0; i < 8; ++i) f.push_back(static_cast<std::uint8_t>(id >> (8 * i)));
+    };
+    appendGuard(shortSpills);
+    appendGuard(longSpills);
+    CHECK(vs::HandlerId(shortSpills.data(), shortSpills.size()) == id);
+    CHECK(vs::HandlerId(longSpills.data(), longSpills.size()) == id);
+    CHECK(!vs::HandlerId(longSpills.data(), 0x3F));  // truncated spill
+    CHECK(!vs::HandlerId(longSpills.data(), longSpills.size() - 1));  // truncated ID
+
+    auto decoy = longSpills;
+    const std::uint8_t compare[] = {0x83, 0x79, 0x10, 0x00};
+    std::memcpy(decoy.data() + 0x3C, compare, sizeof compare);  // inside the last spill's displacement
+    std::memset(decoy.data() + 0x40, 0x90, sizeof compare);
+    CHECK(!vs::HandlerId(decoy.data(), decoy.size()));
+
+    auto outside = longSpills;
+    outside.insert(outside.begin(), 0x55);  // a real guard at +0x41, past the supported prologue
+    CHECK(!vs::HandlerId(outside.data(), outside.size()));
+
+    auto badBranch = longSpills;
+    badBranch[0x45] = 0x7F;
+    CHECK(!vs::HandlerId(badBranch.data(), badBranch.size()));
+}
+
+TEST(vi_type_handles_and_builtin_names) {
+    CHECK(vs::Classify(0x80000000u) == vs::TypeKind::Builtin);
+    CHECK(vs::Classify(0xC0000007u) == vs::TypeKind::Dynamic);
+    CHECK(vs::Classify(12u) == vs::TypeKind::ProgramLocal);
+    CHECK(std::strcmp(vs::BuiltinTypeName(0x80000000u), "System.Object") == 0);
+    CHECK(std::strcmp(vs::BuiltinTypeName(0x80000006u), "System.String") == 0);
+    CHECK(vs::BuiltinTypeName(0x80000066u) == nullptr && vs::BuiltinTypeName(5u) == nullptr);
+    // every name in the table hashes (atStringHash) to the full-name hash the engine registered
+    std::size_t named = 0;
+    bool ok = true;
+    for (const auto& t : vs::kBuiltinTypes)
+        if (t.name) { ++named; ok = ok && Joaat(t.name) == t.fullNameHash; }
+    CHECK(ok && named == 101 && vs::kBuiltinTypes.size() == 102);
+    CHECK(vs::kBuiltinTypes[73].name == nullptr);  // the one still unknown (T1.12)
+    CHECK(std::strcmp(vs::BuiltinTypeName(0x80000000u | 71), "System.Rage") == 0);
+}
+
+TEST(vi_program_view_reads_xbox_layout) {
+    alignas(16) std::uint8_t prog[0x200] = {};
+    alignas(16) std::uint8_t code[32] = {};
+    auto put32 = [&](std::size_t o, std::uint32_t v) { std::memcpy(prog + o, &v, 4); };
+    auto put64 = [&](std::size_t o, std::uint64_t v) { std::memcpy(prog + o, &v, 8); };
+    put32(vs::program::kNameHash, 0xB407AF85u);
+    std::uint16_t ver = vs::program::kResourceVersion;
+    std::memcpy(prog + vs::program::kResourceVersionField, &ver, 2);
+    put32(vs::program::kTypeCount, 3);
+    put64(vs::program::kCodeBase, reinterpret_cast<std::uintptr_t>(code));
+    put32(vs::program::kImportCount, 2);
+    prog[vs::program::kFlags + 1] = 0x01;  // operands obfuscated
+    vs::ProgramView v(reinterpret_cast<std::uintptr_t>(prog));
+    CHECK(v.LooksValid() && v.NameHash() == 0xB407AF85u && v.TypeCount() == 3 && v.ImportCount() == 2);
+    CHECK(v.Code() == reinterpret_cast<std::uintptr_t>(code) && v.Obfuscated());
+    prog[vs::program::kResourceVersionField] = 0x70;
+    CHECK(!v.LooksValid());
+}
+
+TEST(vi_thread_view_follows_the_engine_constructor_and_frame_push) {
+    namespace th = vs::thread;
+    namespace fr = vs::frame;
+    // A story thread as 0x141C17F00 + 0x141C180C0 build it: three inline areas.
+    std::vector<std::uint8_t> mem(th::kStorySize + 16);
+    std::uint8_t* t = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(mem.data()) + 15) & ~std::uintptr_t{15});
+    const auto T = reinterpret_cast<std::uintptr_t>(t);
+    auto put = [&](std::uintptr_t a, std::uint64_t v) { std::memcpy(reinterpret_cast<void*>(a), &v, 8); };
+    auto get = [&](std::uintptr_t a) { std::uint64_t v; std::memcpy(&v, reinterpret_cast<void*>(a), 8); return v; };
+    const std::uintptr_t stack = T + th::kStoryStack, locals = T + th::kStoryLocals, frames = T + th::kStoryFramesArea;
+    put(T + th::kStackBegin, stack);
+    put(T + th::kLocalsBegin, locals);
+    put(T + th::kFramesBegin, frames);
+    put(T + th::kFramesBase, frames);
+    put(T + th::kFrame, frames - th::kFrameSize);
+    put(T + th::kFrameBottom, frames);
+    put(T + th::kFramesEnd, frames + th::kFrameSize * th::kStoryFrames);
+    put(T + th::kLocalsBase, locals);
+    put(T + th::kLocalsTop, locals);
+    put(T + th::kLocalsEnd, locals + 8 * th::kStoryLocalSlots);
+    put(T + th::kStackBase, stack);
+    put(T + th::kStackEnd, stack + 8 * th::kStoryStackSlots);
+    put(T + th::kStackTop, stack);
+    vs::ThreadView v(T);
+    CHECK(v.LooksValid() && v.FrameCount() == 0 && !v.CurrentPcOffset() && v.CurrentProgram() == 0);
+
+    alignas(16) std::uint8_t progA[0x200] = {}, progB[0x200] = {}, codeA[64] = {}, codeB[64] = {};
+    put(reinterpret_cast<std::uintptr_t>(progA) + vs::program::kCodeBase, reinterpret_cast<std::uintptr_t>(codeA));
+    put(reinterpret_cast<std::uintptr_t>(progB) + vs::program::kCodeBase, reinterpret_cast<std::uintptr_t>(codeB));
+    // the frame push: frame += 56; {pc = code + off, program, args = stack top, locals = locals top, saved top}
+    auto push = [&](std::uint8_t* prog, std::uint8_t* code, std::uint32_t off, bool engine) {
+        std::uintptr_t f = get(T + th::kFrame) + th::kFrameSize;
+        put(T + th::kFrame, f);
+        put(f + fr::kPc, reinterpret_cast<std::uintptr_t>(code) + off);
+        put(f + fr::kProgram, reinterpret_cast<std::uintptr_t>(prog));
+        put(f + fr::kArgs, get(T + th::kStackTop));
+        put(f + fr::kLocals, engine ? 0 : get(T + th::kLocalsTop));
+        put(f + fr::kSavedLocalsTop, get(T + th::kLocalsTop));
+        put(T + th::kLocalsTop, get(T + th::kLocalsTop) + 32);
+    };
+    put(T + th::kStackTop, stack + 16);  // two arguments
+    push(progA, codeA, 0x10, false);
+    push(progB, codeB, 0x24, true);
+    CHECK(v.LooksValid() && v.FrameCount() == 2);
+    CHECK(v.CurrentProgram() == reinterpret_cast<std::uintptr_t>(progA));  // skips the engine frame
+    CHECK(v.CurrentPcOffset() == 0x24u);
+    // script context: a pushed frame makes progB the current program; putting +0x48 back undoes it
+    const std::uintptr_t before = get(T + th::kFrame);
+    CHECK(vs::PushProgramFrame(T, reinterpret_cast<std::uintptr_t>(progB)) == before);
+    CHECK(v.LooksValid() && v.FrameCount() == 3 && v.CurrentProgram() == reinterpret_cast<std::uintptr_t>(progB));
+    CHECK(v.CurrentPcOffset() == 0u);
+    put(T + th::kFrame, before);
+    CHECK(v.CurrentProgram() == reinterpret_cast<std::uintptr_t>(progA));
+    CHECK(vs::PushProgramFrame(T, 0) == 0 && get(T + th::kFrame) == before);
+    // a full frame area is refused
+    put(T + th::kFrame, frames + th::kFrameSize * (th::kStoryFrames - 1));
+    CHECK(vs::PushProgramFrame(T, reinterpret_cast<std::uintptr_t>(progB)) == 0);
+    put(T + th::kFrame, before);
+    // layout validator catches a broken thread
+    put(T + th::kStackTop, stack + 8 * th::kStoryStackSlots + 8);
+    CHECK(!v.LooksValid());
+    put(T + th::kStackTop, stack);
+    put(T + th::kFrame, frames + 3);  // not on a frame boundary
+    CHECK(!v.LooksValid());
+}
+
+TEST(vi_instance_list_walks_tls_slots_to_threads) {
+    // Two OS threads' TLS slots hold instances; a third slot is empty (instance gone).
+    alignas(16) std::uint8_t instA[vs::instance::kSize] = {}, instB[vs::instance::kSize] = {};
+    alignas(16) std::uint8_t thrA[64] = {}, thrB[64] = {};
+    auto put = [](void* base, std::size_t off, std::uint64_t v) { std::memcpy(static_cast<std::uint8_t*>(base) + off, &v, 8); };
+    put(instA, vs::instance::kThread, reinterpret_cast<std::uintptr_t>(thrA));
+    put(instB, vs::instance::kThread, reinterpret_cast<std::uintptr_t>(thrB));
+    std::uint64_t tlsSlotA = reinterpret_cast<std::uintptr_t>(instA), tlsSlotB = reinterpret_cast<std::uintptr_t>(instB),
+                  tlsSlotC = 0;
+    std::uint64_t items[3] = {reinterpret_cast<std::uintptr_t>(&tlsSlotA), reinterpret_cast<std::uintptr_t>(&tlsSlotC),
+                              reinterpret_cast<std::uintptr_t>(&tlsSlotB)};
+    alignas(16) std::uint8_t list[16] = {};
+    std::uint32_t cap = 4, count = 3;
+    std::memcpy(list + vs::instance_list::kCapacity, &cap, 4);
+    std::memcpy(list + vs::instance_list::kCount, &count, 4);
+    put(list, vs::instance_list::kItems, reinterpret_cast<std::uintptr_t>(items));
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> seen;
+    auto n = vs::ForEachInstance(reinterpret_cast<std::uintptr_t>(list),
+                                 [&](std::uintptr_t i, std::uintptr_t t) { seen.emplace_back(i, t); });
+    CHECK(n == 2 && seen.size() == 2);
+    CHECK(seen[0].first == reinterpret_cast<std::uintptr_t>(instA) && seen[0].second == reinterpret_cast<std::uintptr_t>(thrA));
+    CHECK(seen[1].first == reinterpret_cast<std::uintptr_t>(instB) && seen[1].second == reinterpret_cast<std::uintptr_t>(thrB));
+    count = 9;  // count > capacity: a broken list is not walked
+    std::memcpy(list + vs::instance_list::kCount, &count, 4);
+    CHECK(vs::ForEachInstance(reinterpret_cast<std::uintptr_t>(list), [&](std::uintptr_t, std::uintptr_t) {}) == 0);
+    static_assert(vs::instance::kSize == 912 && vs::instance::kThread + 8 <= vs::instance::kSize);
+}
+
+TEST(vi_ecs_component_lookup_matches_engine_formula) {
+    namespace ecs = shvi::gta6::ecs;
+    // World record with 72 slots per entity (the fixed lookups go up to slot 71).
+    constexpr std::uint32_t kWidth = 72, kEntities = 4;
+    std::vector<std::uint16_t> index(kWidth * kEntities, ecs::world::kNone);
+    alignas(16) std::uint8_t compA[3 * 0x40] = {}, compB[2 * 0x100] = {};
+    struct Storage { std::uint64_t base, stride; };
+    std::vector<Storage> storage(kWidth, Storage{0, 0});
+    storage[44] = {reinterpret_cast<std::uintptr_t>(compA), 0x40};
+    storage[70] = {reinterpret_cast<std::uintptr_t>(compB), 0x100};
+    index[2 * kWidth + 44] = 2;  // entity index 2 has slot 44 -> element 2
+    index[2 * kWidth + 70] = 1;  // and slot 70 -> element 1
+    index[1 * kWidth + 44] = 0;
+    alignas(16) std::uint8_t rec[ecs::world::kRecordSize] = {};
+    std::memcpy(rec + ecs::world::kSlotsPerEntity, &kWidth, 4);
+    std::uint64_t p = reinterpret_cast<std::uintptr_t>(index.data());
+    std::memcpy(rec + ecs::world::kIndexTable, &p, 8);
+    p = reinterpret_cast<std::uintptr_t>(storage.data());
+    std::memcpy(rec + ecs::world::kStorage, &p, 8);
+    const auto R = reinterpret_cast<std::uintptr_t>(rec);
+    const std::uint32_t id2 = (ecs::kMainWorld << ecs::kWorldShift) | 2, id1 = (ecs::kMainWorld << ecs::kWorldShift) | 1;
+    CHECK(ecs::World(id2) == 3 && ecs::Index(id2) == 2 && (id2 & 0x3E0000) == 0x60000);  // what the engine tests
+    CHECK(ecs::Component(R, id2, 44) == reinterpret_cast<std::uintptr_t>(compA) + 2 * 0x40);
+    CHECK(ecs::Component(R, id2, 70) == reinterpret_cast<std::uintptr_t>(compB) + 0x100);
+    CHECK(ecs::Component(R, id1, 44) == reinterpret_cast<std::uintptr_t>(compA));
+    CHECK(ecs::Component(R, id1, 70) == 0);   // 0xFFFF: no component
+    CHECK(ecs::Component(R, id2, 99) == 0);   // past the row width
+    std::uint32_t zero = 0;
+    std::memcpy(rec + ecs::world::kSlotsPerEntity, &zero, 4);
+    CHECK(ecs::Component(R, id2, 44) == 0);   // unused world
+}
+
+namespace {
+// A fake pool with the engine's layout: +0 base, +8 u32 stride, +0x28 u32* info, +0x30 u32 required flags.
+struct FakePool {
+    alignas(16) std::uint8_t raw[shvi::gta6::ecs::pool::kSize] = {};
+    void Set(std::uintptr_t base, std::uint32_t stride, const std::uint32_t* info, std::uint32_t mask) {
+        namespace pl = shvi::gta6::ecs::pool;
+        std::uint64_t b = base, i = reinterpret_cast<std::uintptr_t>(info);
+        std::memcpy(raw + pl::kBase, &b, 8);
+        std::memcpy(raw + pl::kStride, &stride, 4);
+        std::memcpy(raw + pl::kInfo, &i, 8);
+        std::memcpy(raw + pl::kRequired, &mask, 4);
+    }
+    std::uintptr_t addr() const { return reinterpret_cast<std::uintptr_t>(raw); }
+};
+}  // namespace
+
+TEST(vi_pool_handle_round_trips_like_0x140D36890) {
+    namespace ecs = shvi::gta6::ecs;
+    alignas(16) std::uint8_t items[4 * 0x200] = {};
+    // info: bits 17-26 generation, low bits flags; the engine ORs (info & 0xFFFE0000) into the handle.
+    std::uint32_t info[4] = {0x1u, (5u << 17) | 0x3u, (0x3FFu << 17) | 0x1u, (7u << 17)};
+    FakePool p;
+    p.Set(reinterpret_cast<std::uintptr_t>(items), 0x200, info, 0x1);
+    auto obj = [&](int i) { return reinterpret_cast<std::uintptr_t>(items) + 0x200u * i; };
+    std::uint32_t h1 = ecs::PoolHandleOf(p.addr(), obj(1));
+    CHECK(h1 == (1u | (5u << 17)));
+    CHECK(ecs::PoolAt(p.addr(), h1) == obj(1));
+    CHECK(ecs::PoolAt(p.addr(), ecs::PoolHandleOf(p.addr(), obj(2))) == obj(2));
+    CHECK(ecs::PoolAt(p.addr(), 1u | (6u << 17)) == 0);  // stale generation
+    CHECK(ecs::PoolAt(p.addr(), 3u | (7u << 17)) == 0);  // slot lacks the required flag
+    CHECK(ecs::PoolAt(p.addr(), 0x1FFFF) == 0);          // the engine's "none"
+    p.Set(0, 0x200, info, 0x1);
+    CHECK(ecs::PoolAt(p.addr(), h1) == 0);  // no storage
+}
+
+TEST(vi_pool_walk_lists_live_items_like_0x140518D30) {
+    namespace ecs = shvi::gta6::ecs;
+    alignas(16) std::uint8_t items[5 * 0x40] = {};
+    // capacity 5; items 1 and 3 have the required flag, item 4 has another flag only
+    std::uint32_t info[5] = {0, (2u << 17) | 0x1u, 0, (8u << 17) | 0x3u, 0x2u};
+    FakePool p;
+    p.Set(reinterpret_cast<std::uintptr_t>(items), 0x40, info, 0x1);
+    std::uint32_t cap = 5, count = 2;
+    std::memcpy(p.raw + ecs::pool::kCapacity, &cap, 4);
+    std::memcpy(p.raw + ecs::pool::kCount, &count, 4);
+    std::uintptr_t out[4] = {};
+    CHECK(ecs::PoolCapacity(p.addr()) == 5 && ecs::PoolCount(p.addr()) == 2);
+    CHECK(ecs::LiveItems(p.addr(), out, 4) == 2);
+    CHECK(out[0] == reinterpret_cast<std::uintptr_t>(items) + 0x40 && out[1] == reinterpret_cast<std::uintptr_t>(items) + 0xC0);
+    CHECK(ecs::LiveItems(p.addr(), out, 1) == 2);  // the total, even when out is short
+    CHECK(ecs::LiveItems(p.addr(), nullptr, 0) == 2);
+    p.Set(0, 0x40, info, 0x1);
+    CHECK(ecs::LiveItems(p.addr(), out, 4) == 0);  // no storage
+}
+
+TEST(vi_entity_pool_lookup_by_world_like_0x143C30F40) {
+    namespace ecs = shvi::gta6::ecs;
+    alignas(16) std::uint8_t items[3 * 0x80] = {};
+    std::uint32_t info[3] = {0, (9u << 17) | 0x4u, (9u << 17)};
+    FakePool p;
+    p.Set(reinterpret_cast<std::uintptr_t>(items), 0x80, info, 0x4);
+    std::uint64_t table[32] = {};
+    table[ecs::kMainWorld] = p.addr();
+    const auto T = reinterpret_cast<std::uintptr_t>(table);
+    // ECS id: bits 0-16 index, 17-21 world, 22-31 generation (compared with info bits 17-26).
+    std::uint32_t id = 1u | (ecs::kMainWorld << ecs::kWorldShift) | (9u << 22);
+    CHECK(ecs::Generation(id) == 9);
+    CHECK(ecs::WorldPoolItem(T, id) == reinterpret_cast<std::uintptr_t>(items) + 0x80);
+    CHECK(ecs::WorldPoolItem(T, id ^ (1u << 22)) == 0);   // wrong generation
+    CHECK(ecs::WorldPoolItem(T, (id & ~0x1FFFFu) | 2) == 0);  // required flag missing
+    CHECK(ecs::WorldPoolItem(T, (id & ~(0x1Fu << 17)) | (4u << 17)) == 0);  // world without a pool
+    CHECK(ecs::WorldPoolItem(T, id | 0x1FFFF) == 0);
+}
+
+TEST(vi_entity_matrix_offsets_like_0x141B4F130_and_0x145B8F760) {
+    namespace ecs = shvi::gta6::ecs;
+    // Heading 90 degrees: right = +y, forward = -x, up = +z; entity at world (100, 50, 7).
+    ecs::Matrix m{{0, 1, 0}, {-1, 0, 0}, {0, 0, 1}};
+    ecs::Vec3 pos{100, 50, 7};
+    auto w = ecs::LocalToWorld(m, pos, {2, 3, 1});  // 2 m right, 3 m ahead, 1 m up
+    CHECK(w.x == 97 && w.y == 52 && w.z == 8);
+    auto l = ecs::WorldToLocal(m, pos, w);
+    CHECK(l.x == 2 && l.y == 3 && l.z == 1);
+    CHECK(ecs::UprightValue(m) == 1.0f);
+    alignas(16) std::uint8_t obj[0xA0] = {};
+    float rows[12] = {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0};
+    std::memcpy(obj + ecs::object::kMatrix, rows, sizeof rows);
+    ecs::Matrix r = ecs::ReadMatrix(reinterpret_cast<std::uintptr_t>(obj));
+    CHECK(r.right.y == 1 && r.forward.x == -1 && r.up.z == 1);
+}
+
+TEST(vi_packed_position_decodes_like_0x144DC3790) {
+    namespace ecs = shvi::gta6::ecs;
+    // The SIMD decode: lanes x,y get + 32 * int16 at bytes 12/14; z is the float at bytes 8..11.
+    ecs::PackedPosition p{3.5f, -10.25f, 41.0f, 120, -37};
+    std::uint8_t raw[16];
+    std::memcpy(raw, &p, 16);
+    std::int16_t sx, sy;
+    float fx, fy, fz;
+    std::memcpy(&fx, raw + 0, 4);
+    std::memcpy(&fy, raw + 4, 4);
+    std::memcpy(&fz, raw + 8, 4);
+    std::memcpy(&sx, raw + 12, 2);
+    std::memcpy(&sy, raw + 14, 2);
+    auto w = ecs::Decode(p);
+    CHECK(w.x == fx + 32.0f * sx && w.y == fy + 32.0f * sy && w.z == fz);
+    CHECK(w.x == 3843.5f && w.y == -1194.25f && w.z == 41.0f);
+    auto q = ecs::Encode({-2501.75f, 6000.0f, -3.0f});
+    auto back = ecs::Decode(q);
+    CHECK(back.x == -2501.75f && back.y == 6000.0f && back.z == -3.0f);
+    CHECK(q.x >= -16.0f && q.x <= 16.0f && q.y >= -16.0f && q.y <= 16.0f);
+    static_assert(ecs::object::kEntityId == 156 && ecs::object::kPosition == 112);
+}
+
+// ------------------------------------------------------------------ fibers
+TEST(fiber_wait_and_order) {
+    std::uint64_t now = 0;
+    FiberScheduler s([&] { return now; });
+    struct Ctx { std::vector<std::string>* log; const char* name; std::uint32_t ms; int runs; };
+    std::vector<std::string> log;
+    Ctx a{&log, "a", 0, 0}, b{&log, "b", 100, 0};
+    auto fn = [](void* u) {
+        auto* c = static_cast<Ctx*>(u);
+        for (;;) {
+            c->log->push_back(c->name);
+            ++c->runs;
+            FiberScheduler::Wait(c->ms);
+        }
+    };
+    s.Add(&s, fn, &a);
+    s.Add(&s, fn, &b);
+    s.Tick();          // a, b
+    now = 50; s.Tick();   // a
+    now = 100; s.Tick();  // a, b
+    CHECK(a.runs == 3 && b.runs == 2);
+    CHECK((log == std::vector<std::string>{"a", "b", "a", "a", "b"}));
+    CHECK(!FiberScheduler::InScript());
+    CHECK(s.Live() == 2);
+}
+
+TEST(fiber_crash_isolation_and_removal) {
+    FiberScheduler s([] { return std::uint64_t{0}; });
+    int good = 0;
+    s.Add(nullptr, [](void*) { throw std::runtime_error("boom"); }, nullptr);
+    s.Add(nullptr, [](void*) { *static_cast<volatile int*>(nullptr) = 1; }, nullptr);
+    int owner = 0;
+    s.Add(&owner, [](void* u) { for (;;) { ++*static_cast<int*>(u); FiberScheduler::Wait(0); } }, &good);
+    s.Add(nullptr, [](void*) {}, nullptr);  // returns: Done, reaped
+    s.Tick();
+    s.Tick();
+    CHECK(good == 2);
+    CHECK(s.Crashed() == 2);
+    CHECK(s.Live() == 1);
+    s.RemoveOwner(&owner);
+    s.Tick();
+    CHECK(good == 2 && s.Live() == 0);
+}
+
+TEST(fiber_kill_all) {
+    FiberScheduler s([] { return std::uint64_t{0}; });
+    int n = 0;
+    s.Add(nullptr, [](void* u) { for (;;) { ++*static_cast<int*>(u); FiberScheduler::Wait(0); } }, &n);
+    s.Tick();
+    s.KillAll();
+    s.Tick();
+    CHECK(n == 1 && s.Live() == 0);
+}
+
+TEST(fiber_drop_owner_now_frees_only_that_owner_at_once) {
+    FiberScheduler s([] { return std::uint64_t{0}; });
+    int a = 0, b = 0, ownerA = 0, ownerB = 0;
+    auto loop = [](void* u) { for (;;) { ++*static_cast<int*>(u); FiberScheduler::Wait(0); } };
+    s.Add(&ownerA, loop, &a);
+    s.Add(&ownerB, loop, &b);
+    s.Tick();
+    s.Add(&ownerA, loop, &a);  // still pending: dropped too
+    s.RemoveOwner(&ownerA);    // a queued removal for the same owner is dropped with it
+    CHECK(s.DropOwnerNow(&ownerA) == 2);
+    CHECK(s.Live() == 1);
+    s.Tick();
+    CHECK(a == 1 && b == 2);
+    CHECK(s.DropOwnerNow(&ownerA) == 0);
+}
+
+// ------------------------------------------------------------------ guard
+TEST(guard_arms_after_offline_streak_and_latches) {
+    OnlineGuard g;
+    CHECK(!g.Allowed());
+    for (int i = 0; i < OnlineGuard::kArmTicks - 1; ++i) g.Report(GameMode::Offline);
+    CHECK(!g.Allowed());
+    g.Report(GameMode::Offline);
+    CHECK(g.Allowed());
+    g.Report(GameMode::Unknown);  // loading screen: pause, re-arm needed
+    CHECK(!g.Allowed() && !g.Latched());
+    for (int i = 0; i < OnlineGuard::kArmTicks; ++i) g.Report(GameMode::Offline);
+    CHECK(g.Allowed());
+    g.Report(GameMode::Transition);
+    CHECK(g.Latched() && !g.Allowed());
+    for (int i = 0; i < 100; ++i) g.Report(GameMode::Offline);  // one-way
+    CHECK(g.Latched() && !g.Allowed());
+}
+
+TEST(guard_preflight) {
+    std::vector<std::wstring_view> ac = {L"BEClient_x64.dll"};
+    std::vector<std::wstring_view> flags = {L"-StraightIntoFreemode"};
+    auto none = [](std::wstring_view) { return false; };
+    auto be = [](std::wstring_view m) { return m == L"BEClient_x64.dll"; };
+    CHECK(OnlineGuard::Check(ac, flags, L"game.exe -windowed", none).ok);
+    CHECK(!OnlineGuard::Check(ac, flags, L"game.exe", be).ok);
+    CHECK(!OnlineGuard::Check(ac, flags, L"game.exe -straightintofreemode", none).ok);
+}
+
+// ------------------------------------------------------------------ pe
+TEST(pe_loaded_module_and_version) {
+    auto m = pe::Module::FromLoaded(GetModuleHandleW(nullptr));
+    CHECK(m && !m->ExecutableRegions().empty());
+    auto v = pe::GetModuleVersion(GetModuleHandleW(L"kernel32.dll"));
+    CHECK(v && v->major >= 6);
+}
+
+TEST(pe_map_image_file_matches_loaded_layout) {
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::string err;
+    auto mapped = pe::MapImageFile(path, &err);
+    CHECK(mapped.has_value());
+    if (!mapped) { printf("  map error: %s\n", err.c_str()); return; }
+    auto loaded = pe::Module::FromLoaded(GetModuleHandleW(nullptr));
+    CHECK(loaded && mapped->module.image.size == loaded->image.size);
+    CHECK(mapped->module.sections.size() == loaded->sections.size());
+    CHECK(mapped->preferredBase != 0 && mapped->timeDateStamp != 0);
+    // Code bytes sit at the same RVA in both (x64 .text carries no base relocations here).
+    auto fn = reinterpret_cast<std::uintptr_t>(&eng::Add3);
+    std::uintptr_t rva = fn - loaded->image.begin;
+    CHECK(std::memcmp(reinterpret_cast<const void*>(mapped->module.image.begin + rva),
+                      reinterpret_cast<const void*>(fn), 16) == 0);
+    CHECK(!pe::MapImageFile(L"./shvi_missing_test_image.exe", &err) && !err.empty());
+}
+
+TEST(pe_image_file_imports_exports) {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    pe::ImageFile exe;
+    CHECK(exe.Load(self, nullptr));
+    auto imps = exe.Imports();
+    CHECK(std::any_of(imps.begin(), imps.end(), [](const std::string& s) { return _stricmp(s.c_str(), "KERNEL32.dll") == 0; }));
+
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    pe::ImageFile ver;
+    CHECK(ver.Load(std::wstring(sys) + L"\\version.dll", nullptr));
+    auto ex = ver.ExportNames();
+    CHECK(std::find(ex.begin(), ex.end(), "VerQueryValueW") != ex.end());
+    pe::ImageFile di;
+    CHECK(di.Load(std::wstring(sys) + L"\\dinput8.dll", nullptr));
+    auto dx = di.ExportNames();
+    CHECK(std::find(dx.begin(), dx.end(), "DirectInput8Create") != dx.end());
+    pe::ImageFile xi;
+    CHECK(xi.Load(std::wstring(sys) + L"\\xinput1_4.dll", nullptr));
+    auto xe = xi.Exports();
+    CHECK(std::any_of(xe.begin(), xe.end(), [](const auto& x) { return x.name == "XInputGetState" && x.ordinal == 2; }));
+    CHECK(std::any_of(xe.begin(), xe.end(), [](const auto& x) { return x.name.empty() && x.ordinal == 100; }));
+}
+
+// ------------------------------------------------------------------ SDK (C++ wrapper over the C ABI)
+namespace fakeapi {
+std::uint64_t hash;
+std::vector<std::uint64_t> pushed;
+alignas(16) std::uint64_t ret[4];
+void Init(std::uint64_t h) { hash = h; pushed.clear(); }
+void Push(std::uint64_t v) { pushed.push_back(v); }
+std::uint64_t* Call() { ret[0] = hash == 7 ? pushed[0] * 2 : 0; return ret; }
+}  // namespace fakeapi
+
+TEST(sdk_wrapper_marshals_through_c_abi) {
+    shvi_api a{};
+    a.size = sizeof(a);
+    a.abi_major = SHVI_ABI_MAJOR;
+    a.native_init = fakeapi::Init;
+    a.native_push64 = fakeapi::Push;
+    a.native_call = fakeapi::Call;
+    CHECK(shvi_api_compatible(&a));
+    shvi::api() = &a;
+    CHECK(shvi::invoke<int>(7, 21) == 42);
+    shvi::invoke<void>(8, 1.0f, true, -1);
+    CHECK(fakeapi::pushed.size() == 3 && fakeapi::pushed[0] == 0x3F800000u && fakeapi::pushed[1] == 1 &&
+          fakeapi::pushed[2] == ~0ull);
+    shvi_api old = a;
+    old.size = 8;
+    CHECK(!shvi_api_compatible(&old));
+}
+
+TEST(sdk_abi_1_1_appends_tick_register) {
+    CHECK(SHVI_ABI_MAJOR == 1 && SHVI_ABI_MINOR >= 1);
+    // append-only: the new field sits right after the last 1.0 field
+    CHECK(offsetof(shvi_api, tick_register) == offsetof(shvi_api, keyboard_register) + sizeof(void*));
+    shvi_api host10{};
+    host10.size = static_cast<std::uint32_t>(offsetof(shvi_api, tick_register));  // a 1.0 host
+    host10.abi_major = 1;
+    CHECK(SHVI_API_HAS(&host10, keyboard_register) && !SHVI_API_HAS(&host10, tick_register));
+    host10.size = sizeof(shvi_api);
+    CHECK(SHVI_API_HAS(&host10, tick_register));
+}
+
+TEST(sdk_abi_1_2_appends_entity_api) {
+    CHECK(SHVI_ABI_MAJOR == 1 && SHVI_ABI_MINOR >= 2);
+    CHECK(offsetof(shvi_api, world_get_all) == offsetof(shvi_api, tick_register) + sizeof(void*));
+    CHECK(offsetof(shvi_api, entity_ptr) == offsetof(shvi_api, world_get_all) + sizeof(void*));
+    CHECK(sizeof(shvi_entity_ref) == 16);
+    shvi_api host11{};
+    host11.size = static_cast<std::uint32_t>(offsetof(shvi_api, world_get_all));  // a 1.1 host
+    host11.abi_major = 1;
+    CHECK(SHVI_API_HAS(&host11, tick_register) && !SHVI_API_HAS(&host11, world_get_all));
+    CHECK(!SHVI_API_HAS(&host11, entity_ptr));
+    CHECK(SHVI_ENTITY_PED == 0 && SHVI_ENTITY_VEHICLE == 1 && SHVI_ENTITY_OBJECT == 2 && SHVI_ENTITY_PICKUP == 3);
+}
+
+TEST(ready_gate_needs_game_ready_and_guard) {
+    using shvi::Readiness;
+    shvi::ReadyGate gate;
+    CHECK(!gate.Update(Readiness::Ready, false));     // guard not Offline yet
+    CHECK(!gate.Update(Readiness::NotReady, true));   // loading: no player ped
+    CHECK(!gate.Update(Readiness::Unknown, true));    // no signal: fail closed
+    CHECK(gate.Update(Readiness::Ready, true));
+    CHECK(gate.Changed() && gate.Open());
+    CHECK(gate.Update(Readiness::Ready, true) && !gate.Changed());
+    CHECK(!gate.Update(Readiness::NotReady, true));   // closes again between loads
+    CHECK(gate.Changed() && !gate.Open());
+    CHECK(!gate.Update(Readiness::Ready, false));     // guard wins
+}
+
+TEST(sdk_abi_1_3_appends_static_ptr) {
+    CHECK(SHVI_ABI_MINOR >= 3);
+    CHECK(offsetof(shvi_api, static_ptr) == offsetof(shvi_api, entity_ptr) + sizeof(void*));
+    CHECK(offsetof(shvi_api, present_register) == offsetof(shvi_api, static_ptr) + sizeof(void*));  // 1.4 follows
+    shvi_api host12{};
+    host12.size = static_cast<std::uint32_t>(offsetof(shvi_api, static_ptr));  // a 1.2 host
+    host12.abi_major = 1;
+    CHECK(SHVI_API_HAS(&host12, entity_ptr) && !SHVI_API_HAS(&host12, static_ptr));
+    shvi::api() = &host12;
+    CHECK(shvi::static_ptr<int>(1, 0, 0) == nullptr);  // the wrapper refuses on an older host
+}
+
+// ------------------------------------------------------------------ json + native table (T2.3)
+TEST(json_parses_objects_arrays_escapes_and_rejects_junk) {
+    std::string err;
+    auto v = json::Parse(R"({"a": [1, 2.5, "x\"yA"], "b": {"c": true, "d": null}, "e": "0x1F"})", &err);
+    CHECK(v && v->IsObject() && err.empty());
+    const json::Value* a = v->Get("a");
+    CHECK(a && a->items.size() == 3 && a->items[1].num == 2.5 && a->items[2].str == "x\"yA");
+    CHECK(v->Get("b")->Get("c")->b && v->Get("b")->Get("d")->kind == json::Value::Kind::Null);
+    CHECK(json::ToU64(v->Get("e")) == 0x1Fu && json::ToU64(&a->items[0]) == 1u && !json::ToU64(&a->items[1]));
+    CHECK(!json::Parse("{\"a\": }", &err) && !err.empty());
+    CHECK(!json::Parse("[1, 2", &err));
+    CHECK(!json::Parse("{} x", &err));
+}
+
+namespace nativetable_fake {
+// A fake image with two handler-shaped functions (vi_handler_id test shape).
+std::vector<std::uint8_t> Handler(std::uint64_t id) {
+    std::vector<std::uint8_t> f = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x10, 0x00, 0x78, 0x00, 0xC3};
+    std::size_t cold = f.size();
+    f[10] = static_cast<std::uint8_t>(cold - 11);
+    f.insert(f.end(), {0x48, 0x8B, 0x01, 0x48, 0xB9});
+    for (int i = 0; i < 8; ++i) f.push_back(static_cast<std::uint8_t>(id >> (8 * i)));
+    f.insert(f.end(), {0x48, 0x89, 0x08, 0xEB, 0x00});
+    while (f.size() < 64) f.push_back(0xCC);
+    return f;
+}
+}  // namespace nativetable_fake
+
+TEST(native_table_binds_by_build_and_handler_id) {
+    using namespace nativetable_fake;
+    std::vector<std::uint8_t> image(0x400, 0xCC);
+    auto h1 = Handler(0x1111222233334444ull), h2 = Handler(0x5555666677778888ull);
+    std::memcpy(image.data() + 0x100, h1.data(), h1.size());
+    std::memcpy(image.data() + 0x200, h2.data(), h2.size());
+    const char* text = R"({"build": {"exe": "x.exe", "pe_timestamp": 1794606036},
+      "natives": {
+        "GOOD_ONE": {"rva": "0x100", "id": "0x1111222233334444", "args": 1, "params": ["int"], "ret": "int"},
+        "MOVED":    {"rva": "0x200", "id": "0x1111222233334444"},
+        "DENIED":   {"rva": "0x200", "id": "0x5555666677778888", "deny": true},
+        "OUTSIDE":  {"rva": "0x7FF0", "id": "0x1"},
+        "NO_ID":    {"rva": "0x100"}
+      }})";
+    NativeTable t;
+    std::string err;
+    std::size_t skipped = 0;
+    CHECK(ParseNativeTable(text, &t, &err, &skipped) && t.peTimestamp == 1794606036u && skipped == 1);
+    CHECK(t.natives.size() == 4 && t.natives[0].params.size() == 1 && t.natives[2].deny);
+    auto base = reinterpret_cast<std::uintptr_t>(image.data());
+    auto readId = [&](std::uintptr_t fn) -> std::optional<std::uint64_t> {
+        return vs::HandlerId(reinterpret_cast<const std::uint8_t*>(fn), base + image.size() - fn);
+    };
+    EngineTable e;
+    auto rep = BindNativeTable(t, 1794606036u, base, image.size(), readId, e);
+    CHECK(!rep.refused && rep.bound == 1 && rep.denied == 1 && rep.idMismatch == 1 && rep.outOfImage == 1);
+    NativeTarget good = e.Find(EngineHash("GOOD_ONE"));
+    CHECK(good.Valid() && good.fn == image.data() + 0x100 && good.thunk == &detail::ViNativeThunk);
+    CHECK(!e.Find(EngineHash("MOVED")).Valid() && !e.Find(EngineHash("DENIED")).Valid());
+    EngineTable other;
+    auto wrong = BindNativeTable(t, 1794606037u, base, image.size(), readId, other);  // another build
+    CHECK(wrong.refused && wrong.bound == 0 && other.Size() == 0);
+    CHECK(!ParseNativeTable(R"({"natives": {}})", &t, &err));  // no build: refused
+}
+
+TEST(native_table_parses_the_shipped_catalog) {
+    NativeTable t;
+    std::string err;
+    bool ok = LoadNativeTableFile(SHVI_TABLE_W, &t, &err);
+    CHECK(ok && t.peTimestamp == 1794606036u && t.version == "1.0.2.1");
+    std::size_t denied = 0, withParams = 0;
+    for (const auto& n : t.natives) {
+        denied += n.deny;
+        withParams += !n.params.empty() || n.args == 0;
+    }
+    CHECK(t.natives.size() == 6829 && denied == 2 && withParams == t.natives.size());
+}
+
+// ABI 1.16 native_hash_from_id: a handler id (what console tools and NativeDB tables give) -> the engine hash
+// native_init takes. Every table entry maps, bound or not; an unknown id is 0; the first of two entries wins.
+TEST(native_id_index_maps_handler_ids_to_engine_hashes) {
+    NativeTable t;
+    std::string err;
+    CHECK(LoadNativeTableFile(SHVI_TABLE_W, &t, &err));
+    NativeIdIndex ids(t);
+    CHECK(ids.size() == t.natives.size());
+    CHECK(ids.EngineHashOf(0x6471F11FF69D8A77ull) == 0x56490000FA92E226ull);  // PLAYER_PED_ID, the example in shvi.h
+    CHECK(EngineHash("PLAYER_PED_ID") == 0x56490000FA92E226ull);
+    for (const auto& n : t.natives) CHECK(ids.EngineHashOf(n.id) == EngineHash(n.name));
+    CHECK(ids.EngineHashOf(0x56490000FA92E226ull) == 0);  // an engine hash is not an id
+    CHECK(ids.EngineHashOf(0) == 0);
+
+    NativeTable two;
+    const char* text = R"({"build": {"pe_timestamp": 1},
+      "natives": {"FIRST": {"rva": "0x100", "id": "0x42"}, "SECOND": {"rva": "0x200", "id": "0x42"},
+                  "DENIED": {"rva": "0x300", "id": "0x43", "deny": true}}})";
+    CHECK(ParseNativeTable(text, &two, &err));
+    NativeIdIndex dup(two);
+    CHECK(dup.size() == 2 && dup.EngineHashOf(0x42) == EngineHash("FIRST") && dup.EngineHashOf(0x43) == EngineHash("DENIED"));
+    CHECK(NativeIdIndex().EngineHashOf(0x42) == 0);
+}
+
+// ------------------------------------------------------------------ trampolines (T2.9)
+TEST(trampolines_stay_within_4gb_above_the_base) {
+    // A base in our own image: the window above it has free space.
+    auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    TrampolineAllocator a(base);
+    void* p = a.Allocate(100);
+    void* q = a.Allocate(16);
+    CHECK(p && q && a.InRange(p, 100) && a.InRange(q, 16) && a.BlockCount() == 1);
+    CHECK(reinterpret_cast<std::uintptr_t>(q) == reinterpret_cast<std::uintptr_t>(p) + 112);  // 16-aligned bump
+    auto off = a.OffsetOf(p);
+    CHECK(off && base + *off == reinterpret_cast<std::uintptr_t>(p));
+    std::memset(p, 0xC3, 100);  // committed and writable
+    CHECK(!a.OffsetOf(reinterpret_cast<void*>(base - 1)));
+    CHECK(!a.InRange(reinterpret_cast<void*>(base + TrampolineAllocator::kWindow)));
+    CHECK(a.InRange(reinterpret_cast<void*>(base + TrampolineAllocator::kWindow - 1)));
+    // A base just under the top of user space has no room: refused, nothing out of range.
+    TrampolineAllocator top(0x7FFF'FFFF'0000ull);
+    CHECK(top.Allocate(64) == nullptr && top.BlockCount() == 0);
+    CHECK(a.Allocate(0) == nullptr);
+}
+
+// ------------------------------------------------------------------ thread context (T2.7)
+namespace threadctx_fake {
+alignas(16) std::uint8_t tls[0x1500] = {};
+alignas(16) std::uint8_t instance[vs::instance::kSize] = {};
+alignas(16) std::uint8_t thread[0x100] = {};
+std::uintptr_t Tls() { return reinterpret_cast<std::uintptr_t>(tls); }
+int enters = 0, leaves = 0;
+void* lastScope = nullptr;
+std::uint32_t lastId = 0;
+void* lastThread = nullptr;
+void Enter(void* inst, void* thr, void* scope, bool activate, std::uint32_t id) {
+    ++enters; lastScope = scope; lastId = id; lastThread = thr;
+    CHECK(inst == instance && activate);
+}
+void Leave(void* scope) { ++leaves; CHECK(scope == lastScope); }
+}  // namespace threadctx_fake
+
+TEST(thread_context_switch_scope_tls_and_none) {
+    using namespace threadctx_fake;
+    using shvi::gta6::ThreadContextMode;
+    CHECK(shvi::gta6::ParseThreadContextMode("scope\r\n") == ThreadContextMode::EngineScope);
+    CHECK(shvi::gta6::ParseThreadContextMode(" tls") == ThreadContextMode::TlsSwap);
+    CHECK(shvi::gta6::ParseThreadContextMode("") == ThreadContextMode::None);
+    CHECK(shvi::gta6::ParseThreadContextMode("yes") == ThreadContextMode::None);
+    auto inst = reinterpret_cast<std::uintptr_t>(instance), thr = reinterpret_cast<std::uintptr_t>(thread);
+    std::memcpy(tls + vs::instance::kTlsSlots + 8 * 2, &inst, 8);  // slot 2 holds the tick thread's instance
+    std::memcpy(instance + vs::instance::kThread, &thr, 8);
+    std::uint32_t id = 0x77;
+    std::memcpy(instance + vs::instance::kId, &id, 4);
+    std::uintptr_t engineThread = 0xABCD;
+    std::memcpy(tls + 0x1478, &engineThread, 8);
+    shvi::gta6::ThreadContextEngine e{&Enter, &Leave, &Tls, 0x1478};
+    {
+        shvi::gta6::ScopedScriptThread s(ThreadContextMode::EngineScope, e);
+        CHECK(s.Active() && enters == 1 && leaves == 0 && lastId == 0x77 && lastThread == thread);
+    }
+    CHECK(leaves == 1);
+    {
+        shvi::gta6::ScopedScriptThread s(ThreadContextMode::TlsSwap, e);
+        std::uintptr_t cur;
+        std::memcpy(&cur, tls + 0x1478, 8);
+        CHECK(s.Active() && cur == thr);
+    }
+    std::uintptr_t after;
+    std::memcpy(&after, tls + 0x1478, 8);
+    CHECK(after == engineThread && enters == 1);  // restored; no scope calls in TLS mode
+    {
+        shvi::gta6::ScopedScriptThread s(ThreadContextMode::None, e);
+        CHECK(!s.Active());
+    }
+    std::memset(tls + vs::instance::kTlsSlots, 0, 8 * vs::instance::kSlotKinds);  // no instance on this thread
+    {
+        shvi::gta6::ScopedScriptThread s(ThreadContextMode::EngineScope, e);
+        CHECK(!s.Active() && enters == 1);
+    }
+}
+
+// ------------------------------------------------------------------ UI adapter (T2.8)
+namespace uiadapter_fake {
+std::vector<std::array<std::uint64_t, 3>> calls;
+void DisableControlAction(rage::ViNativeContext* c) {
+    CHECK(c->argCount == 3 && c->retCount == 0);
+    calls.push_back({c->args[0], c->args[1], c->args[2]});
+}
+}  // namespace uiadapter_fake
+
+TEST(ui_disable_menu_controls_calls_disable_control_action_per_control) {
+    using namespace uiadapter_fake;
+    shvi::gta6::DisableControls(&DisableControlAction);
+    CHECK(calls.size() == shvi::gta6::kMenuControls.size());
+    bool shape = true;
+    for (std::size_t i = 0; i < calls.size(); ++i)
+        shape = shape && calls[i][0] == 0 && calls[i][1] == shvi::gta6::kMenuControls[i] && calls[i][2] == 0;
+    CHECK(shape && calls[0][1] == Joaat("INPUT_FRONTEND_UP"));
+    shvi::gta6::DisableControls(nullptr);  // not bound: nothing happens
+    CHECK(calls.size() == shvi::gta6::kMenuControls.size());
+}
+
+// ------------------------------------------------------------------ generated natives (T2.10)
+namespace natives_fake {
+std::uint64_t hash = 0;
+std::vector<std::uint64_t> pushed;
+alignas(16) std::uint64_t ret[4] = {};
+void Init(std::uint64_t h) { hash = h; pushed.clear(); }
+void Push(std::uint64_t v) { pushed.push_back(v); }
+std::uint64_t* Call() { return ret; }
+}  // namespace natives_fake
+
+TEST(generated_natives_pack_entities_and_vectors_into_cells) {
+    using namespace natives_fake;
+    shvi_api a{};
+    a.size = sizeof(a);
+    a.abi_major = SHVI_ABI_MAJOR;
+    a.native_init = Init;
+    a.native_push64 = Push;
+    a.native_call = Call;
+    shvi::api() = &a;
+    namespace n = shvi::natives;
+    shvi_entity_ref ped{0x1111, 0x2222};
+    ret[0] = 175;
+    CHECK(n::ENTITY::GET_ENTITY_HEALTH(ped) == 175 && hash == shvi::sdk::EngineHash("GET_ENTITY_HEALTH"));
+    CHECK((pushed == std::vector<std::uint64_t>{0x1111, 0x2222}));
+    n::ENTITY::SET_ENTITY_COORDS(ped, n::Vec3{1.0f, 2.0f, 3.0f, 0}, true, false, false, true, 0.5f);
+    CHECK(pushed.size() == 9 && pushed[2] == (0x3F800000ull | (0x40000000ull << 32)) && pushed[3] == 0x40400000ull);
+    CHECK(pushed[4] == 1 && pushed[7] == 1 && pushed[8] == 0x3F000000ull);
+    float xyz[4] = {10.f, 20.f, 30.f, 0.f};
+    std::memcpy(ret, xyz, 16);
+    n::Vec3 c = n::ENTITY::GET_ENTITY_COORDS(ped, true);
+    CHECK(c.x == 10.f && c.y == 20.f && c.z == 30.f && pushed.size() == 3);
+    ret[0] = 1;
+    CHECK(n::PAD::IS_CONTROL_JUST_PRESSED(0, Joaat("INPUT_FRONTEND_ACCEPT")) && pushed[1] == Joaat("INPUT_FRONTEND_ACCEPT"));
+}
+
+// ------------------------------------------------------------------ shared draw list (engine/draw.h; the rest in tests/engine)
+TEST(drawlist_concurrent_no_torn_frames) {
+    draw::DrawList d;
+    std::atomic<bool> done{false};
+    std::atomic<int> mismatches{0}, reads{0};
+    std::latch firstFrameRead{1};
+    std::thread consumer([&] {
+        while (!done.load()) {
+            auto f = d.Front();
+            if (f->empty()) continue;
+            for (const auto& it : *f)
+                if (it.x != f->front().x) { ++mismatches; break; }
+            if (++reads == 1) firstFrameRead.count_down();
+        }
+    });
+    for (int n = 0; n < 10000; ++n) {
+        for (int i = 0; i < n % 7 + 1; ++i) d.AddRect(float(n), 0, 0, 0, 0);
+        d.Publish();
+        // A fast producer can otherwise finish before the reader is scheduled.
+        if (n == 0) firstFrameRead.wait();
+    }
+    done = true;
+    consumer.join();
+    CHECK(mismatches.load() == 0);
+    CHECK(reads.load() > 0);
+    CHECK(d.Front()->size() == 9999 % 7 + 1);
+}
+
+// ------------------------------------------------------------------ UI_DRAW_* -> shared draw list (T7.1)
+static void CallEngine(const EngineTable& t, const char* name, std::vector<std::uint64_t> args) {
+    NativeTarget nt = t.Find(EngineHash(name));
+    std::uint64_t ret[4] = {};
+    rage::NativeCallContext c{};
+    c.ret = ret;
+    c.args = args.data();
+    c.argCount = static_cast<std::uint32_t>(args.size());
+    if (nt.thunk) nt.thunk(nt.fn, &c);
+}
+static EngineTable MakeUiDrawTable() {
+    EngineTable t;
+    t.Bind<void(float, float, float, float, std::uint32_t)>(EngineHash("UI_DRAW_RECT"), &draw::Rect);
+    t.Bind<void(const char*, float, float, float, std::int32_t, std::uint32_t, std::int32_t)>(
+        EngineHash("UI_DRAW_TEXT"), &draw::Text);
+    return t;
+}
+
+TEST(ui_draw_adapters_fill_drawlist) {
+    auto& d = draw::List();
+    d.Clear();
+    EngineTable t = MakeUiDrawTable();
+    CallEngine(t, "UI_DRAW_RECT", {shvi_f2u(0.25f), shvi_f2u(0.5f), shvi_f2u(0.1f), shvi_f2u(0.2f), 0x11223344u});
+    const char* menu = "MENU";
+    CallEngine(t, "UI_DRAW_TEXT", {reinterpret_cast<std::uintptr_t>(menu), shvi_f2u(0.9f), shvi_f2u(0.1f),
+                                   shvi_f2u(0.4f), 4, 0xFFFFFFFFu, 2});
+    d.Publish();
+    auto f = d.Front();
+    CHECK(f->size() == 2);
+    if (f->size() == 2) {
+        CHECK((*f)[0].kind == draw::Item::Kind::Rect && (*f)[0].x == 0.25f && (*f)[0].h == 0.2f &&
+              (*f)[0].rgba == 0x11223344u);
+        CHECK((*f)[1].kind == draw::Item::Kind::Text && (*f)[1].text == "MENU" && (*f)[1].scale == 0.4f &&
+              (*f)[1].align == 2 && (*f)[1].x == 0.9f);
+    }
+    // align is clamped to 0..2
+    CallEngine(t, "UI_DRAW_TEXT", {reinterpret_cast<std::uintptr_t>(menu), 0, 0, shvi_f2u(0.4f), 0, 1,
+                                   static_cast<std::uint64_t>(-3)});
+    CallEngine(t, "UI_DRAW_TEXT", {reinterpret_cast<std::uintptr_t>(menu), 0, 0, shvi_f2u(0.4f), 0, 1, 9});
+    d.Publish();
+    f = d.Front();
+    CHECK(f->size() == 2 && (*f)[0].align == 0 && (*f)[1].align == 2);
+    d.Clear();
+}
+
+TEST(ui_draw_text_null_and_long) {
+    auto& d = draw::List();
+    d.Clear();
+    draw::Text(nullptr, 0.1f, 0.1f, 0.35f, 0, 0xFFFFFFFFu, 0);
+    d.Publish();
+    CHECK(d.Front()->empty());
+    std::string longText(5000, 'x');
+    draw::Text(longText.c_str(), 0.1f, 0.1f, 0.35f, 0, 0xFFFFFFFFu, 0);
+    d.Publish();
+    CHECK(d.Front()->size() == 1 && d.Front()->at(0).text.size() == 5000);
+    d.Clear();
+}
+
+TEST(ui_draw_cleared_when_gate_closes) {
+    auto& d = draw::List();
+    d.AddRect(0.1f, 0.1f, 0.1f, 0.1f, 1);
+    draw::FinishTick(true);
+    CHECK(d.Front()->size() == 1);
+    d.AddRect(0.2f, 0.2f, 0.2f, 0.2f, 1);
+    draw::FinishTick(false);
+    CHECK(d.Front()->empty());
+    draw::FinishTick(true);
+    CHECK(d.Front()->empty());
+}
+
+TEST(draw_list_image_item) {
+    draw::DrawList d;
+    d.AddRect(0, 0, 1, 1, 0x000000FFu);
+    d.AddImage(7, 0.1f, 0.2f, 0.3f, -1.0f, 0xFFFFFF80u);
+    d.Publish();
+    auto f = d.Front();
+    CHECK(f->size() == 2 && (*f)[1].kind == draw::Item::Kind::Image);
+    const draw::Item& it = (*f)[1];
+    CHECK(it.texture == 7 && it.x == 0.1f && it.y == 0.2f && it.w == 0.3f && it.h == -1.0f && it.rgba == 0xFFFFFF80u);
+    CHECK((*f)[0].texture == 0 && it.text.empty());
+}
+
+// ------------------------------------------------------------------ ABI 1.11 notify (engine/notify.h)
+TEST(notify_order_cap_and_text) {
+    std::uint64_t now = 1000;
+    toast::Queue q([&] { return now; });
+    for (int i = 1; i <= 7; ++i) q.Push("n" + std::to_string(i), 0);
+    auto v = q.Visible();
+    CHECK(v.size() == toast::kMaxShown);                 // the two oldest went first
+    CHECK(v.front().text == "n3" && v.back().text == "n7");  // oldest first
+    q.Clear();
+    q.Push("", 0);
+    q.Push("   ", 0);
+    q.Push(std::string_view(), 0);
+    CHECK(q.Visible().empty());
+    q.Push("two\nlines\t", 0);
+    CHECK(q.Visible().at(0).text == "two lines ");
+    std::string longText(toast::kMaxBytes - 1, 'a');
+    longText += "\xC3\xA9tail";  // a 2-byte character across the cut: dropped whole
+    q.Clear();
+    q.Push(longText, 0);
+    std::string got = q.Visible().at(0).text;
+    CHECK(got.size() == toast::kMaxBytes - 1 && got.find('\xC3') == std::string::npos);
+}
+
+TEST(notify_expiry_and_fade) {
+    std::uint64_t now = 0;
+    toast::Queue q([&] { return now; });
+    q.Push("default", 0);    // kDefaultMs
+    q.Push("short", 1000);
+    q.Push("huge", 10'000'000);  // capped at kMaxMs
+    auto alphaOf = [&](const char* t) {
+        for (auto& s : q.Visible())
+            if (s.text == t) return s.alpha;
+        return -1.0f;
+    };
+    CHECK(alphaOf("short") == 1.0f && alphaOf("default") == 1.0f);
+    now = 1000 - toast::kFadeMs / 2;  // half way through the short one's fade
+    float a = alphaOf("short");
+    CHECK(a > 0.45f && a < 0.55f);
+    now = 1000;
+    CHECK(alphaOf("short") < 0 && q.Visible().size() == 2);
+    now = toast::kDefaultMs - 100;
+    a = alphaOf("default");
+    CHECK(a > 0.2f && a < 0.3f);
+    now = toast::kDefaultMs;
+    CHECK(q.Visible().size() == 1 && alphaOf("huge") == 1.0f);
+    now = toast::kMaxMs;
+    CHECK(q.Visible().empty());
+    // Shorter than the fade: fades over its whole life.
+    now = 0;
+    q.Push("blink", 100);
+    now = 50;
+    a = alphaOf("blink");
+    CHECK(a > 0.45f && a < 0.55f);
+    CHECK(toast::Fade(0x11223380u, 0.5f) == 0x11223340u && toast::Fade(0xFFFFFFFFu, 2.0f) == 0xFFFFFFFFu &&
+          toast::Fade(0xFFFFFFFFu, -1.0f) == 0xFFFFFF00u);
+}
+
+TEST(notify_draws_bottom_left_newest_lowest) {
+    std::uint64_t now = 0;
+    toast::Queue q([&] { return now; });
+    draw::DrawList d;
+    CHECK(!q.Draw(d) && d.Pending() == 0);
+    q.Push("older", 1000);
+    q.Push("newer", 1000);
+    CHECK(q.Draw(d));
+    d.Publish();
+    auto f = d.Front();
+    CHECK(f->size() == 6);  // panel, stripe, text per notification
+    // The newest is drawn first, lowest; each panel ends at the bottom line or above the one below it.
+    const draw::Item& newestPanel = (*f)[0];
+    const draw::Item& olderPanel = (*f)[3];
+    CHECK((*f)[2].kind == draw::Item::Kind::Text && (*f)[2].text == "newer" && (*f)[5].text == "older");
+    CHECK(std::fabs(newestPanel.y + newestPanel.h - toast::kBottom) < 1e-5f);
+    CHECK(olderPanel.y + olderPanel.h < newestPanel.y && newestPanel.x == toast::kLeft);
+    CHECK(newestPanel.w > toast::kStripe + 2 * toast::kPadX && newestPanel.w < toast::kMaxWidth);
+    CHECK(newestPanel.rgba == toast::kPanel && (*f)[1].rgba == toast::kAccent && (*f)[2].rgba == toast::kText);
+    // Fading: every part's alpha drops together.
+    now = 1000 - toast::kFadeMs / 4;
+    q.Draw(d);
+    d.Publish();
+    f = d.Front();
+    CHECK(((*f)[2].rgba & 0xFF) > 0x38 && ((*f)[2].rgba & 0xFF) < 0x48 && ((*f)[1].rgba & 0xFF) < 0x48);
+    // A long text is cut to fit the widest panel.
+    q.Clear();
+    q.Push(std::string(150, 'W'), 0);
+    q.Draw(d);
+    d.Publish();
+    f = d.Front();
+    CHECK((*f)[0].w <= toast::kMaxWidth + 1e-4f && (*f)[2].text.size() < 150 &&
+          (*f)[2].text.substr((*f)[2].text.size() - 3) == "...");
+}
+
+// ------------------------------------------------------------------ ABI 1.4 present_register (T7.1)
+TEST(abi_1_4_present_fields) {
+    CHECK(SHVI_ABI_MINOR >= 4);
+    shvi_api a{};
+    a.size = sizeof(shvi_api);
+    CHECK(SHVI_API_HAS(&a, present_register));
+    CHECK(SHVI_API_HAS(&a, present_unregister));
+    a.size = offsetof(shvi_api, present_register);
+    CHECK(!SHVI_API_HAS(&a, present_register));
+    CHECK(SHVI_API_HAS(&a, static_ptr));
+    CHECK(offsetof(shvi_api, native_exists) == offsetof(shvi_api, present_unregister) + sizeof(void*));  // 1.5 follows
+    shvi_present_info info{};
+    info.struct_size = sizeof(info);
+    CHECK(offsetof(shvi_present_info, swap_chain) == 16 && offsetof(shvi_present_info, back_buffer_index) == 48);
+    CHECK(sizeof(shvi_present_info) == 56);
+}
+
+// ------------------------------------------------------------------ script_call on VIctory's live image
+// Bytes read from the live title under victory-gta6 (2026-11-24): VIctory rewrote the 9-byte
+// `mov rcx, gs:[58h]` into `call rel32; nop dword [rax+0]`, so the file-exact signature had 0 hits.
+TEST(script_call_resolves_on_victory_rewritten_image) {
+    alignas(16) std::uint8_t img[128] = {};
+    const std::uint8_t live[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+                                 0x30, 0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0xE8, 0xF6, 0xE0, 0x20, 0xFC,
+                                 0x0F, 0x1F, 0x40, 0x00, 0x4C, 0x89, 0xCB, 0x44, 0x89, 0xC5, 0x49, 0x89, 0xD6};
+    std::memcpy(img + 32, live, sizeof(live));
+    auto base = reinterpret_cast<std::uintptr_t>(img);
+    scan::Scanner s({base, sizeof(img)}, {{base, sizeof(img)}});
+    auto profiles = CreateGta6Profiles();
+    bool found = false;
+    for (const auto& t : profiles.at(0)->ScanTargets()) {
+        if (t.name != "script_call") continue;
+        found = true;
+        auto hit = s.Resolve(t);
+        CHECK(hit && hit->value == base + 32);
+    }
+    CHECK(found);
+}
+
+// ------------------------------------------------------------------ hosted start under VIctory (T7.1)
+TEST(host_info_from_title_splits_path) {
+    HMODULE self = GetModuleHandleW(nullptr);
+    HostInfo h = HostInfoFromTitle(self, L"D:\\g\\GTA6\\game_scarlett_master.exe");
+    CHECK(h.exe == self);
+    CHECK(h.exePath == L"D:\\g\\GTA6\\game_scarlett_master.exe");
+    CHECK(h.exeName == L"game_scarlett_master.exe");
+    CHECK(h.exeDir == L"D:\\g\\GTA6");
+    HostInfo fwd = HostInfoFromTitle(self, L"D:/g/x.exe");
+    CHECK(fwd.exeName == L"x.exe" && fwd.exeDir == L"D:/g");
+}
+
+TEST(host_info_matches_xbox_profile) {
+    HostInfo h = HostInfoFromTitle(GetModuleHandleW(nullptr), L"D:\\g\\GTA6\\game_scarlett_master.exe");
+    auto profiles = CreateGta6Profiles();
+    bool matched = false;
+    for (auto& p : profiles)
+        if (p->Matches(h)) matched = true;
+    CHECK(matched);
+}
+
+TEST(hosted_from_loaded_accepts_dll_image) {
+    // VIctory maps the title with IMAGE_FILE_DLL set; FromLoaded must not care.
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const std::uint8_t*>(k32) +
+                                                           reinterpret_cast<const IMAGE_DOS_HEADER*>(k32)->e_lfanew);
+    CHECK((nt->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0);
+    auto m = pe::Module::FromLoaded(k32);
+    CHECK(m && !m->ExecutableRegions().empty());
+}
+
+TEST(victory_title_info_rejects_bad) {
+    static_assert(sizeof(VictoryTitleInfo) == 32);
+    const wchar_t* path = L"D:\\g\\GTA6\\game_scarlett_master.exe";
+    VictoryTitleInfo ok{sizeof(VictoryTitleInfo), 1, GetModuleHandleW(nullptr), 0x1000, path};
+    CHECK(ValidateTitleInfo(&ok) == SHVI_OK);
+    CHECK(ValidateTitleInfo(nullptr) != SHVI_OK);
+    VictoryTitleInfo small = ok;
+    small.struct_size = 24;
+    CHECK(ValidateTitleInfo(&small) != SHVI_OK);
+    VictoryTitleInfo v2 = ok;
+    v2.version = 2;
+    CHECK(ValidateTitleInfo(&v2) != SHVI_OK);
+    VictoryTitleInfo nobase = ok;
+    nobase.image_base = nullptr;
+    CHECK(ValidateTitleInfo(&nobase) != SHVI_OK);
+    VictoryTitleInfo nopath = ok;
+    nopath.exe_path = nullptr;
+    CHECK(ValidateTitleInfo(&nopath) != SHVI_OK);
+    VictoryTitleInfo bigger = ok;
+    bigger.struct_size = 48;  // a newer VIctory with more fields is fine
+    CHECK(ValidateTitleInfo(&bigger) == SHVI_OK);
+}
+
+// ------------------------------------------------------------------ title finder
+static std::uint8_t* ReadWholeFile(const std::wstring& path, DWORD* size) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    DWORD got = 0;
+    *size = GetFileSize(h, nullptr);
+    auto* buf = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, *size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (buf && !(ReadFile(h, buf, *size, &got, nullptr) && got == *size)) {
+        VirtualFree(buf, 0, MEM_RELEASE);
+        buf = nullptr;
+    }
+    CloseHandle(h);
+    return buf;
+}
+
+constexpr std::uint64_t kBoundSlot = 0x00007FF712345678ull;
+
+// A runner's raw read of the exe sits below the real image, even with bound-looking values at
+// the slot RVAs. This exe's sections are 0x200-aligned in the file, so only the image has the
+// import descriptor at its RVA.
+TEST(title_finder_skips_raw_copy_for_bound_image) {
+    wchar_t self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+    auto file = title::ReadTitleFile(std::wstring(self, n));
+    CHECK(file && !file->slots.empty() && file->importRva != 0);
+    if (!file) return;
+    DWORD size = 0;
+    std::uint8_t* raw = ReadWholeFile(file->path, &size);
+    CHECK(raw != nullptr);
+    if (!raw) return;
+    for (const auto& s : file->slots)
+        if (s.rva + sizeof(kBoundSlot) <= size) std::memcpy(raw + s.rva, &kBoundSlot, sizeof(kBoundSlot));
+    auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    CHECK(reinterpret_cast<std::uintptr_t>(raw) < image);  // the scan reaches the raw copy first
+    CHECK(title::FindRunningTitle(*file) == image);
+    VirtualFree(raw, 0, MEM_RELEASE);
+}
+
+// An image whose imports are unbound, or bound except for the last descriptor, does not count.
+TEST(title_finder_needs_every_descriptor_bound) {
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring path = std::wstring(sys) + L"\\findstr.exe";
+    auto file = title::ReadTitleFile(path);
+    CHECK(file && file->slots.size() >= 2 && file->importRva != 0);
+    if (!file || file->slots.size() < 2) return;
+
+    // An image the loader mapped without binding, and a writable copy of it to bind by hand.
+    HMODULE mapped = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    CHECK(mapped != nullptr);
+    if (!mapped) return;
+    auto* copy = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, file->sizeOfImage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    for (std::uint32_t off = 0; off < file->sizeOfImage; off += 0x1000)
+        ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<std::uint8_t*>(mapped) + off, copy + off,
+                          (std::min)(0x1000u, file->sizeOfImage - off), nullptr);
+    CHECK(title::FindRunningTitle(*file) == 0);
+
+    for (std::size_t i = 0; i + 1 < file->slots.size(); ++i)
+        std::memcpy(copy + file->slots[i].rva, &kBoundSlot, sizeof(kBoundSlot));
+    CHECK(title::FindRunningTitle(*file) == 0);  // the last descriptor's last slot is still unbound
+
+    std::memcpy(copy + file->slots.back().rva, &kBoundSlot, sizeof(kBoundSlot));
+    CHECK(title::FindRunningTitle(*file) == reinterpret_cast<std::uintptr_t>(copy));
+
+    VirtualFree(copy, 0, MEM_RELEASE);
+    FreeLibrary(mapped);
+}
+
+// ------------------------------------------------------------------ mods-folder start: the title image
+// A PE32+ with one .rdata section holding a debug directory and its CodeView record, in file layout
+// (section raw data at 0x400) or image layout (at its RVA 0x1000), so the two differ.
+static std::vector<std::uint8_t> BuildPdbPe(const char* pdbPath, bool fileLayout, const char* sig = "RSDS") {
+    constexpr std::uint32_t kRva = 0x1000, kRaw = 0x400, kRecordAt = 0x40;
+    std::vector<std::uint8_t> pe(fileLayout ? kRaw + 0x200 : kRva + 0x1000, 0);
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(pe.data());
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(pe.data() + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.SizeOfImage = kRva + 0x1000;
+    nt->OptionalHeader.SizeOfHeaders = kRaw;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG] = {kRva, sizeof(IMAGE_DEBUG_DIRECTORY)};
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    std::memcpy(sec->Name, ".rdata", 6);
+    sec->VirtualAddress = kRva;
+    sec->Misc.VirtualSize = 0x1000;
+    sec->PointerToRawData = kRaw;
+    sec->SizeOfRawData = 0x200;
+    const std::size_t at = fileLayout ? kRaw : kRva;
+    const std::uint32_t recordSize = 24 + static_cast<std::uint32_t>(std::strlen(pdbPath)) + 1;
+    auto dbg = reinterpret_cast<IMAGE_DEBUG_DIRECTORY*>(pe.data() + at);
+    dbg->Type = IMAGE_DEBUG_TYPE_CODEVIEW;
+    dbg->SizeOfData = recordSize;
+    dbg->AddressOfRawData = kRva + kRecordAt;
+    dbg->PointerToRawData = kRaw + kRecordAt;
+    std::memcpy(pe.data() + at + kRecordAt, sig, 4);
+    std::memcpy(pe.data() + at + kRecordAt + 24, pdbPath, recordSize - 24);
+    return pe;
+}
+
+constexpr char kXboxPdbPath[] = "X:/fixtures/build/game_scarlett_master.pdb";
+
+TEST(title_image_pdb_from_codeview_record_in_both_layouts) {
+    for (bool fileLayout : {false, true}) {
+        auto pe = BuildPdbPe(kXboxPdbPath, fileLayout);
+        CHECK(title::CodeViewPdbPath(pe.data(), pe.size(), fileLayout) == kXboxPdbPath);
+        CHECK(title::CodeViewPdbPath(pe.data(), pe.size(), !fileLayout).empty());  // the other layout finds nothing
+        CHECK(title::CodeViewPdbPath(pe.data(), 0x300, fileLayout).empty());  // directory past the end
+        auto nb10 = BuildPdbPe(kXboxPdbPath, fileLayout, "NB10");
+        CHECK(title::CodeViewPdbPath(nb10.data(), nb10.size(), fileLayout).empty());
+    }
+    auto pe = BuildPdbPe(kXboxPdbPath, false);
+    CHECK(title::CodeViewPdbPath(pe.data(), 0x1050, false).empty());  // the path runs past `size`
+    reinterpret_cast<IMAGE_NT_HEADERS64*>(pe.data() + 0x80)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG] = {};
+    CHECK(title::CodeViewPdbPath(pe.data(), pe.size(), false).empty());
+
+    CHECK(title::PdbFileNameIs(kXboxPdbPath, "game_scarlett_master.pdb"));
+    CHECK(title::PdbFileNameIs("D:\\b\\GAME_SCARLETT_MASTER.PDB", "game_scarlett_master.pdb"));
+    CHECK(title::PdbFileNameIs("game_scarlett_master.pdb", "game_scarlett_master.pdb"));
+    CHECK(!title::PdbFileNameIs("X:/b/xgame_scarlett_master.pdb", "game_scarlett_master.pdb"));
+    CHECK(!title::PdbFileNameIs("X:/game_scarlett_master.pdb/other.pdb", "game_scarlett_master.pdb"));
+    CHECK(!title::PdbFileNameIs("", "game_scarlett_master.pdb"));
+    CHECK(title::ExeNameFromPdb(kXboxPdbPath) == L"game_scarlett_master.exe");
+    CHECK(title::ExeNameFromPdb("").empty());
+}
+
+// The exe name the PDB implies is what the Xbox profile matches for a mods-folder start.
+TEST(title_image_exe_name_from_pdb_matches_xbox_profile) {
+    HostInfo h = HostInfoFromTitle(GetModuleHandleW(nullptr), title::ExeNameFromPdb(kXboxPdbPath));
+    CHECK(h.exeName == L"game_scarlett_master.exe" && h.exeDir.empty());
+    bool matched = false;
+    for (auto& p : CreateGta6Profiles()) matched = matched || p->Matches(h);
+    CHECK(matched);
+}
+
+TEST(title_image_pick_by_pdb_or_layer_prefix) {
+    constexpr std::uint32_t MB = 1u << 20;
+    const title::GameImageRule rule{{"game_scarlett_master.pdb"}, {L"victory-image-", L"darner-image-"}, 64 * MB};
+    using LI = title::LoadedImage;
+    std::vector<LI> mods = {
+        LI{0x10000, 200 * MB, L"nvwgf2umx.dll", "nvwgf2umx.pdb"},           // big, but not the title
+        LI{0x20000, 2 * MB, L"victory-image-1a2b-p3c4d.dll", ""},           // the title's Bink DLL
+        LI{0x30000, 120 * MB, L"Victory-Image-45d7eba75627fecc.dll", ""},   // by prefix, no record read
+    };
+    auto pick = title::PickGameImage(mods, rule);
+    CHECK(pick && pick->base == 0x30000);
+    // A layer that renames the module: the PDB still names it.
+    mods[2].name = L"title.dll";
+    mods[2].pdbPath = kXboxPdbPath;
+    pick = title::PickGameImage(mods, rule);
+    CHECK(pick && pick->base == 0x30000);
+    mods.push_back(LI{0x40000, 100 * MB, L"darner-image-77.dll", ""});
+    pick = title::PickGameImage(mods, rule);
+    CHECK(pick && pick->base == 0x30000);  // the largest
+    // Only the title's DLLs so far: nothing yet.
+    CHECK(!title::PickGameImage({mods[0], mods[1]}, rule));
+    mods[2].sizeOfImage = 63 * MB;
+    mods[3].sizeOfImage = 10 * MB;
+    CHECK(!title::PickGameImage(mods, rule));
+}
+
+TEST(title_image_loaded_modules_carry_size_and_pdb) {
+    auto images = title::LoadedImages();
+    auto k32 = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"kernel32.dll"));
+    bool found = false;
+    for (const auto& img : images) {
+        if (img.base != k32) continue;
+        found = true;
+        CHECK(_wcsicmp(img.name.c_str(), L"kernel32.dll") == 0);
+        CHECK(img.sizeOfImage > 0x10000);
+        CHECK(title::PdbFileNameIs(img.pdbPath, "kernel32.pdb"));
+    }
+    CHECK(found);
+    const title::GameImageRule rule{{"kernel32.pdb"}, {}, 0x10000};
+    auto pick = title::PickGameImage(images, rule);
+    CHECK(pick && pick->base == k32);
+}
+
+TEST(native_task_near_search_starts_past_the_program) {
+    namespace nt = gta6::native_task;
+    constexpr std::uintptr_t code = 0x100000000ull;
+    constexpr auto size = gta6::vehicle_experiment::kCodeSize;
+    CHECK(nt::NearStart(code, size, code - 4096, 1) == code + size + 4096);
+    CHECK(nt::NearStart(code, size, code + 0x35000, 2) == code + 0x35000 + 48 + 4096);
+    CHECK(!nt::NearStart(code, size + 1, code, 1));
+    CHECK(!nt::NearStart(code, size, 0, 1));
+    CHECK(!nt::NearStart(code, size, code, 4096));
+    CHECK(!nt::NearStart(code, size, UINTPTR_MAX - 8, 1));
+    CHECK(!nt::NearStart(code, size, code + nt::kPreferredDistance, 1));
+    CHECK(!nt::NearStart(UINTPTR_MAX - size, size, code, 1));
+}
+
+TEST(native_task_page_requires_a_fresh_reservation) {
+    namespace nt = gta6::native_task;
+    nt::PageSearch search;
+    const auto page = search.info.dwPageSize;
+    const auto granularity = search.info.dwAllocationGranularity;
+    void* window = VirtualAlloc(nullptr, nt::kPreferredDistance, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(window);
+    if (!window) return;
+    const auto code = reinterpret_cast<std::uintptr_t>(window);
+    const auto first = nt::NearStart(code, gta6::vehicle_experiment::kCodeSize, code + 0x35000, 1);
+    const auto limit = code + nt::kPreferredDistance;
+    auto* occupied = reinterpret_cast<void*>(limit - granularity);
+    CHECK(VirtualAlloc(occupied, page, MEM_COMMIT, PAGE_READWRITE) == occupied);
+    CHECK(!search.Allocate(first, limit));
+    CHECK(search.reserved && search.committed && search.attempts == 0);
+    CHECK(VirtualFree(window, 0, MEM_RELEASE));
+
+    // Only the previously skipped interval is available to this search.
+    CHECK(!search.Allocate(limit - page + 1, limit));
+    const auto address = search.Allocate(first, limit);
+    CHECK(address >= first && address <= limit - page && address % granularity == 0);
+    if (!address) return;
+    auto* owned = reinterpret_cast<void*>(address);
+    MEMORY_BASIC_INFORMATION memory{};
+    CHECK(VirtualQuery(owned, &memory, sizeof(memory)) == sizeof(memory));
+    CHECK(memory.AllocationBase == owned && memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE);
+    CHECK(memory.Protect == PAGE_READONLY);
+    CHECK(VirtualFree(owned, 0, MEM_RELEASE));
+}
+
+TEST(native_task_wrapper_round_trips_argument_layout) {
+    namespace nt = shvi::gta6::native_task;
+    auto outfit = nt::Build(4, 0xADF, 0x3E829C0, true);
+    CHECK(outfit.has_value());
+    if (!outfit) return;
+    auto call = shvi::gta6::script::DecodeAt(outfit->data(), outfit->size(), 13, true,
+                                           shvi::gta6::script::kXboxKeys, 0x3315);
+    CHECK(call && call->caseId == 139 && (call->a & 0xFFFFFFFFu) == 0x3E829C0u);
+    CHECK(call && ((call->a >> 32) & 0xFF) == 5 && ((call->a >> 40) & 0xFF) == 1);
+    auto type = shvi::gta6::script::DecodeAt(outfit->data(), outfit->size(), 7, true,
+                                           shvi::gta6::script::kXboxKeys, 0x3315);
+    CHECK(type && type->caseId == 47 && type->a == 0xADF);
+    CHECK(!nt::Build(0, 1, 1, true) && !nt::Build(16, 1, 1, true));
+    // more than 4 cells: the block copy (case 8) would leave the rest unset, so the cell loop (case 7) is used
+    auto give = nt::Build(9, 0x8C4, 0x4A87F20, true);
+    CHECK(give.has_value());
+    if (!give) return;
+    auto load = shvi::gta6::script::DecodeAt(give->data(), give->size(), 3, true, shvi::gta6::script::kXboxKeys, 0x3315);
+    CHECK(load && load->caseId == 7 && load->a == 0x0900);
+    auto give4 = nt::Build(4, 0x8C4, 0x4A87F20, true);
+    auto load4 = give4 ? shvi::gta6::script::DecodeAt(give4->data(), give4->size(), 3, true, shvi::gta6::script::kXboxKeys, 0x3315) : std::nullopt;
+    CHECK(load4 && load4->caseId == 8 && load4->a == 0x0400);
+    const auto done = nt::BuildIsCompleted(true);
+    CHECK(done.size() == 3 + 4 + 4 + 2);
+    auto method = shvi::gta6::script::DecodeAt(done.data(), done.size(), 7, true, shvi::gta6::script::kXboxKeys, 0x3315);
+    CHECK(method && method->caseId == 138 && method->a == 0x2E00);
+}
+
+int main() {
+    for (auto& t : Tests()) {
+        int before = g_failed;
+        t.fn();
+        printf("%s %s\n", g_failed == before ? "PASS" : "FAIL", t.name);
+    }
+    printf("\n%zu tests, %d checks, %d failed\n", Tests().size(), g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}
+
+// ---- GTA VI native lock (games/gta6/vi_native_lock.h) and the invoker's fault recovery ----
+#include "games/gta6/vi_native_lock.h"
+
+namespace {
+namespace nl = shvi::gta6::native_lock;
+
+// A handler as the game builds it: prologue, lea reg,[rip+lock], mov rcx,reg, call acquire, call work,
+// epilogue, jmp release. All addresses are absolute; the code is placed at `va`.
+std::vector<std::uint8_t> LockHandler(std::uintptr_t va, std::uintptr_t lock, std::uintptr_t acquire, std::uintptr_t work,
+                                      std::uintptr_t release, bool r14 = false) {
+    std::vector<std::uint8_t> f = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x30};
+    auto rel = [&](std::uintptr_t target) {
+        std::int32_t d = static_cast<std::int32_t>(static_cast<std::intptr_t>(target) - static_cast<std::intptr_t>(va + f.size() + 4));
+        for (int i = 0; i < 4; ++i) f.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(d) >> (8 * i)));
+    };
+    if (r14) f.insert(f.end(), {0x4C, 0x8D, 0x35}); else f.insert(f.end(), {0x48, 0x8D, 0x3D});  // lea r14 / rdi, [rip+..]
+    rel(lock);
+    if (r14) f.insert(f.end(), {0x4C, 0x89, 0xF1}); else f.insert(f.end(), {0x48, 0x89, 0xF9});  // mov rcx, reg
+    f.push_back(0xE8); rel(acquire);
+    f.push_back(0xE8); rel(work);
+    f.insert(f.end(), {0x48, 0x89, 0xF9, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E});
+    f.push_back(0xE9); rel(release);
+    return f;
+}
+}  // namespace
+
+TEST(native_lock_is_read_from_handler_code) {
+    const std::uintptr_t lock = 0x14AAD44E0, acquire = 0x140004B40, release = 0x144D9DAB0;
+    std::vector<nl::Site> sites;
+    for (int i = 0; i < 6; ++i) {
+        const std::uintptr_t va = 0x143CD0000 + 0x400 * i;
+        auto f = LockHandler(va, lock, acquire, 0x143000000 + 0x1000 * i, release, i % 2 == 1);
+        auto s = nl::ParseHandler(f.data(), f.size(), va);
+        CHECK(s && s->lock == lock && s->acquire == acquire);
+        if (s) sites.push_back(*s);
+    }
+    nl::Lock l = nl::Agree(sites);
+    CHECK(l.Valid() && l.lock == lock && l.acquire == acquire && l.release == release);
+
+    CHECK(!nl::Agree({sites.begin(), sites.begin() + 3}).Valid());  // too few handlers to trust
+    auto odd = sites;
+    odd[2].lock += 8;                                              // one handler names another lock
+    CHECK(!nl::Agree(odd).Valid());
+    auto shared = sites;                                           // a second target as common as the release
+    for (auto& s : shared) s.targets.push_back(0x141234560);
+    CHECK(!nl::Agree(shared).Valid());
+
+    std::uint8_t plain[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0xC3};
+    CHECK(!nl::ParseHandler(plain, sizeof plain, 0x140001000));
+
+    // the lock's state: owner thread in the high dword of the first qword, recursion count at +16
+    std::uint8_t state[24] = {};
+    const std::uint32_t me = 0x1234, count = 2;
+    std::memcpy(state + 4, &me, 4);
+    std::memcpy(state + 16, &count, 4);
+    CHECK(nl::Depth(state, me) == 2 && nl::Depth(state, me + 1) == 0 && nl::Owner(state) == me);
+}
+
+namespace {
+std::uint32_t g_markValue = 7, g_restored = 0, g_marks = 0;
+}
+TEST(invoker_restores_after_a_fault_only) {
+    Invoker inv = MakeInvoker();
+    inv.SetFaultRecovery({[]() -> std::uint32_t { ++g_marks; return g_markValue; }, [](std::uint32_t m) { g_restored = m; }});
+    g_restored = 0; g_marks = 0;
+    CHECK(inv.Invoke<int>(1, 2, 3) == 5 && !inv.LastCallFailed());
+    CHECK(g_marks == 1 && g_restored == 0);                          // a good call marks, nothing to restore
+    CHECK(inv.Invoke<int>(5) == 0 && inv.LastCallFailed());          // native 5 faults (SEH caught)
+    CHECK(g_marks == 2 && g_restored == 7);
+}
+
+// ---- fault cut-off: a native that faults kFaultCutoff plugin calls in a row is not called again ----
+namespace {
+bool g_flakyFaults = false;
+int g_flakyCalls = 0;
+void Flaky(rage::NativeCallContext* c) {
+    ++g_flakyCalls;
+    if (g_flakyFaults) *static_cast<volatile int*>(nullptr) = 1;
+    *static_cast<std::uint64_t*>(c->ret) = 7;
+}
+Invoker MakeFlakyInvoker() {
+    return Invoker([](std::uint64_t h) -> rage::NativeHandler { return h == 6 ? Flaky : h == 1 ? fake::Add : nullptr; });
+}
+}  // namespace
+
+TEST(invoker_cuts_off_a_native_after_three_faults_in_a_row) {
+    Invoker inv = MakeFlakyInvoker();
+    g_flakyCalls = 0;
+    g_flakyFaults = true;
+    for (int i = 0; i < Invoker::kFaultCutoff; ++i) CHECK(inv.Invoke<int>(6) == 0 && inv.LastCallFailed());
+    CHECK(g_flakyCalls == Invoker::kFaultCutoff && inv.FaultCount() == 3 && inv.IsCutOff(6));
+    g_flakyFaults = false;  // would work now, but it is cut off for the session
+    CHECK(inv.Invoke<int>(6) == 0 && inv.LastCallFailed());
+    CHECK(g_flakyCalls == Invoker::kFaultCutoff && inv.CutOffCount() == 1 && inv.FaultCount() == 3);
+    CHECK(inv.Invoke<int>(1, 2, 3) == 5 && !inv.IsCutOff(1));  // other natives unaffected
+}
+
+TEST(invoker_fault_run_resets_on_success) {
+    Invoker inv = MakeFlakyInvoker();
+    g_flakyCalls = 0;
+    for (int round = 0; round < 3; ++round) {  // two faults, then a good call: never three in a row
+        g_flakyFaults = true;
+        inv.Invoke<int>(6);
+        inv.Invoke<int>(6);
+        g_flakyFaults = false;
+        CHECK(inv.Invoke<int>(6) == 7 && !inv.LastCallFailed());
+    }
+    CHECK(!inv.IsCutOff(6) && inv.FaultCount() == 6 && inv.CutOffCount() == 0 && g_flakyCalls == 9);
+}
+
+TEST(invoker_cut_off_ignores_the_guards_unchecked_probes) {
+    Invoker inv = MakeFlakyInvoker();
+    g_flakyCalls = 0;
+    g_flakyFaults = true;
+    for (int i = 0; i < 5; ++i) CHECK(inv.InvokeUnchecked<int>(6) == 0);  // probe faults don't count
+    CHECK(!inv.IsCutOff(6) && inv.FaultCount() == 5 && g_flakyCalls == 5);
+    for (int i = 0; i < Invoker::kFaultCutoff; ++i) inv.Invoke<int>(6);
+    CHECK(inv.IsCutOff(6));
+    g_flakyFaults = false;
+    CHECK(inv.InvokeUnchecked<int>(6) == 7 && !inv.LastCallFailed());  // probes still reach it
+    CHECK(inv.Invoke<int>(6) == 0 && inv.CutOffCount() == 1);
+}
+
+TEST(invoker_cut_off_keeps_fault_recovery_and_skips_it_once_cut) {
+    Invoker inv = MakeFlakyInvoker();
+    inv.SetFaultRecovery({[]() -> std::uint32_t { ++g_marks; return g_markValue; }, [](std::uint32_t m) { g_restored = m; }});
+    g_marks = 0;
+    g_flakyFaults = true;
+    int restores = 0;
+    for (int i = 0; i < Invoker::kFaultCutoff; ++i) {
+        g_restored = 0;
+        inv.Invoke<int>(6);
+        restores += g_restored == 7 ? 1 : 0;
+    }
+    CHECK(restores == Invoker::kFaultCutoff && g_marks == 3);  // every counted fault still restores the lock
+    g_restored = 0;
+    inv.Invoke<int>(6);
+    CHECK(g_marks == 3 && g_restored == 0);  // a cut-off call never reaches the game: nothing to mark or restore
+    g_flakyFaults = false;
+}
+
+TEST(invoker_cut_off_follows_the_crossmap_and_logs_once) {
+    const std::wstring path = L"shvi_invoker_cutoff_test.log";
+    shvi::log::Init(path);
+    Crossmap cm;
+    CHECK(cm.Parse("0xCCCC 0x6\n") == 1);
+    Invoker inv = MakeFlakyInvoker();
+    inv.SetCrossmap(&cm);
+    g_flakyFaults = true;
+    inv.Invoke<int>(0xCCCC);
+    inv.Invoke<int>(6);  // old and new hash share one run
+    inv.Invoke<int>(0xCCCC);
+    for (int i = 0; i < 4; ++i) inv.Invoke<int>(6);
+    g_flakyFaults = false;
+    CHECK(inv.IsCutOff(0xCCCC) && inv.IsCutOff(6) && inv.FaultCount() == 3 && inv.CutOffCount() == 4);
+    std::string text;
+    if (FILE* f = _wfsopen(path.c_str(), L"r", _SH_DENYNO)) {
+        char buf[1024];
+        while (std::fgets(buf, sizeof(buf), f)) text += buf;
+        std::fclose(f);
+    }
+    const char* line = "native 0x0000000000000006 faulted 3 calls in a row: cut off";
+    auto first = text.find(line);
+    CHECK(first != std::string::npos && text.find(line, first + 1) == std::string::npos);
+}

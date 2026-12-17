@@ -1,20 +1,27 @@
 ScriptHookVI 0.8.1.2 | December 17, 2026
-Private offline Larp adaptation. Not an official upstream release. No warranty.
+ScriptViceHookVI is an independent offline adaptation for Larp, provided without warranty.
 Copyright (C) 2026 the ScriptHook VI contributors.
-Based on modpapi/scripthook-vi v0.8.1, GPL-3.0-or-later.
+Based on https://github.com/modpapi/scripthook-vi v0.8.1, GPL-3.0-or-later.
+Source mirror and revision used for this adaptation
 https://github.com/L7NEG/scripthook-vi/tree/38cc442c6c39f2594a1cfbac613803c90ff5c5c4
 Changes include a self-contained build, an embedded catalog, Windows plugin loading,
 input and rendering integration, ABI adapters, startup checks and runtime diagnostics.
 Revision 2 stabilizes module enumeration on startup and updates the HUD subtitle lookup.
+This source edition unifies version reporting, separates dependencies from the SDK
+and makes the offline build and regression suite self-contained.
 No executable is extracted. No game binaries, trainer, console or sample mods are bundled.
 
 GTA VI NativeDB from the ScriptHook VI contributors, 1794606036 native_table_full.json
 from the above revision (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/).
 The database is used unchanged. The runtime builds additional lookups from its entries.
+Some candidate labels derive from third-party script and registration research.
+Preserve each confidence field. The grant covers the contributors' rights in the
+database only. Game content and trademarks belong to their respective owners.
 Dear ImGui c1aaac65e896a45f81f47a4d68f9959e0f86c859. MIT, Omar Cornut and contributors.
 MinHook c3fcafdc10146beb5919319d0683e44e3c30d537. BSD-2-Clause, Tsuda Kageyu and contributors.
 VISE SDK header v0.3.2, MIT, letilav0. https://github.com/letilav0/VISE
 Direct-call ABI interoperates with the nanoeray/ScriptHookVI SDK.
+The license texts for bundled dependencies are in third_party/{imgui,minhook,vise}.
 
 Runtime notes
   Target Larp on Windows x64, offline story mode, title build 1.0.2.1 only.

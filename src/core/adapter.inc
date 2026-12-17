@@ -68,7 +68,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info){
     core->scheduler.SetBoundary(ResetDispatch);
     core->host.shviDir=ModsShviDir();
     core->pluginDir=core->host.shviDir+L"\\plugins";
-    *info={sizeof(*info),1,1,{"ScriptHookVI",12},{"0.8.1.1",7},{"SHVI",4}};
+    *info = {sizeof(*info), VISE_ABI_MAJOR, VISE_ABI_MINOR,
+             {"ScriptHookVI", sizeof("ScriptHookVI") - 1},
+             {build::version, sizeof(build::version) - 1}, {"SHVI", 4}};
     auto rc=host->register_tick(host->ctx,HostStep,nullptr,&core->tick);
     if(rc!=VISE_OK)return rc;
     g=core.release();

@@ -1,3 +1,4 @@
+// ScriptViceHookVI, 2026-12-17. Adapted plugin discovery and reload for the Larp package.
 #include "hot_reload.h"
 
 #include <MinHook.h>
