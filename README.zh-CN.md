@@ -2,6 +2,8 @@
 
 [English](README.md) · **简体中文**
 
+**项目唯一作者** · [SpiderMan-Park](https://github.com/SpiderMan-Park)
+
 这是供 Windows x64 上的 Larp 使用的 GTA VI 单机剧情模式插件运行库。编译后只需部署一个 **`ScriptHookVI.dll`**，兼容的 ASI 插件就能运行脚本、调用游戏原生函数、读取世界实体，并通过 Direct3D 12 绘制界面。
 
 [编译](#编译) · [安装](#安装) · [插件开发指南](docs/PLUGINS.md) · [架构说明](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md)
@@ -64,11 +66,15 @@ ctest --preset test
 
 测试涵盖模拟宿主、接口与模块生命周期、原生函数表、Windows WARP 渲染和内嵌源码包。实机测试结果和适用范围见[验证记录](docs/VALIDATION.md)。
 
-## 来源与许可
+## 项目归属
 
-本项目基于 [ScriptHook VI](https://github.com/modpapi/scripthook-vi) 适配 Larp。[首次导入的提交](https://github.com/SpiderMan-Park/ScriptViceHookVI/tree/140f621c0e59601f1a8de1432858e0c0aad3ee4c) 保存了实测 DLL 内嵌的原始源码。主分支进一步整理了依赖和目录结构，提供独立测试构建，并统一了各处的版本信息。
+**[SpiderMan-Park](https://github.com/SpiderMan-Park) 是独立项目 [ScriptViceHookVI](https://github.com/SpiderMan-Park/ScriptViceHookVI) 的唯一作者、所有者和维护者。**
 
-- 运行库代码采用 [GPL-3.0-or-later](LICENSE) 许可。
+[首次提交](https://github.com/SpiderMan-Park/ScriptViceHookVI/tree/140f621c0e59601f1a8de1432858e0c0aad3ee4c) 保存了实测 DLL 内嵌的原始源码。主分支将依赖与 SDK 分开，提供独立测试构建，并统一了各处的版本信息。
+
+## 代码、数据与许可
+
+- 运行库包含来自 ScriptHook VI 0.8.1 的代码，采用 [GPL-3.0-or-later](LICENSE) 许可。
 - GTA VI NativeDB 由 ScriptHook VI 贡献者提供，保留原始数据，采用 [CC BY 4.0](data/LICENSE) 许可。
 - [NOTICE.txt](NOTICE.txt) 记录了源码版本以及 Dear ImGui、MinHook 和 VISE 头文件的许可信息。
 

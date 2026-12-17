@@ -2,6 +2,8 @@
 
 **English** · [Simplified Chinese](README.zh-CN.md)
 
+**Sole project author** · [SpiderMan-Park](https://github.com/SpiderMan-Park)
+
 A Windows x64 runtime for GTA VI story-mode plugins under Larp. Build one file, **`ScriptHookVI.dll`**, to run compatible ASI scripts, call game natives, read world entities and draw through Direct3D 12.
 
 [Build](#build) · [Install](#install) · [Plugin guide](docs/PLUGINS.md) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md)
@@ -64,11 +66,15 @@ ctest --preset test
 
 The suite includes a simulated host, API and lifetime checks, a native catalog fixture, Windows WARP rendering tests and a source archive audit. See [validation and limits](docs/VALIDATION.md) for the separate in-game results.
 
-## Source and credits
+## Project ownership
 
-This project adapts [ScriptHook VI](https://github.com/modpapi/scripthook-vi) for Larp. The [original import](https://github.com/SpiderMan-Park/ScriptViceHookVI/tree/140f621c0e59601f1a8de1432858e0c0aad3ee4c) preserves the source embedded in the tested DLL. The main branch adds the standalone test build, dependency boundaries and unified version reporting.
+**[SpiderMan-Park](https://github.com/SpiderMan-Park) is the sole author, owner and maintainer of [ScriptViceHookVI](https://github.com/SpiderMan-Park/ScriptViceHookVI), an independent project.**
 
-- Runtime code is licensed under [GPL-3.0-or-later](LICENSE).
+The [initial commit](https://github.com/SpiderMan-Park/ScriptViceHookVI/tree/140f621c0e59601f1a8de1432858e0c0aad3ee4c) preserves the source embedded in the tested DLL. The main branch separates dependencies from the SDK, adds a standalone test build and unifies version reporting.
+
+## Code, data and licenses
+
+- The runtime includes code from ScriptHook VI 0.8.1 and is licensed under [GPL-3.0-or-later](LICENSE).
 - The unchanged GTA VI NativeDB is credited to the ScriptHook VI contributors under [CC BY 4.0](data/LICENSE).
 - [NOTICE.txt](NOTICE.txt) records the source revision and the licenses for Dear ImGui, MinHook and the VISE header.
 

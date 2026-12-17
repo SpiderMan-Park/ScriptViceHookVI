@@ -1,8 +1,12 @@
 ScriptHookVI 0.8.1.2 | December 17, 2026
-ScriptViceHookVI is an independent offline adaptation for Larp, provided without warranty.
+ScriptViceHookVI is an independent project for offline use with Larp, provided without warranty.
+SpiderMan-Park is the sole author, owner and maintainer of the ScriptViceHookVI project.
+https://github.com/SpiderMan-Park/ScriptViceHookVI
+
+ScriptHook VI code included in the runtime
 Copyright (C) 2026 the ScriptHook VI contributors.
-Based on https://github.com/modpapi/scripthook-vi v0.8.1, GPL-3.0-or-later.
-Source mirror and revision used for this adaptation
+ScriptHook VI v0.8.1, GPL-3.0-or-later, https://github.com/modpapi/scripthook-vi
+Source mirror and revision
 https://github.com/L7NEG/scripthook-vi/tree/38cc442c6c39f2594a1cfbac613803c90ff5c5c4
 Changes include a self-contained build, an embedded catalog, Windows plugin loading,
 input and rendering integration, ABI adapters, startup checks and runtime diagnostics.
