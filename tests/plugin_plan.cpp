@@ -144,6 +144,33 @@ void HostRequirements() {
           "explicit portable opt-in missing");
 }
 
+void BuildVariants() {
+    Fixture f;
+    f.Add(L"first", R"({"id":"map","gameBuilds":[732,733]})");
+    f.Add(L"second", R"({"id":"map","gameBuild":734})");
+    f.Add(L"consumer", R"({"dependencies":{"map":"*"}})");
+    Host local = host;
+    for (auto key : {732u, 733u, 734u}) {
+        local.gameBuild = key;
+        const auto p = f.Run(local);
+        Check(Loaded(p) == std::vector<std::string>{"map","consumer"}, "variant not selected");
+        Check(p.load[0].name == (key == 734 ? L"second.asi" : L"first.asi"), "wrong build selected");
+    }
+    local.gameBuild = 735;
+    Check(f.Run(local).load.empty(), "unknown build selected a variant");
+    f.Add(L"overlap", R"({"id":"map","gameBuilds":[734,736]})");
+    local.gameBuild = 734;
+    Check(f.Run(local).load.empty(), "overlapping variants selected a provider");
+    for (auto body : {R"({"gameBuilds":[]})", R"({"gameBuilds":[734,734]})",
+                      R"({"gameBuilds":[0,734]})", R"({"gameBuilds":734})",
+                      R"({"gameBuilds":[true]})", R"({"gameBuilds":[734,"735"]})",
+                      R"({"gameBuild":734,"gameBuilds":[734]})", R"({"gameBuilds":[734],"gameBuild":734})"}) {
+        Fixture invalid;
+        invalid.Add(L"bad", body);
+        Check(invalid.Run(local).load.empty(), "invalid build list accepted");
+    }
+}
+
 void BadGraph() {
     Fixture f;
     f.Add(L"a", R"({"dependencies":{"b":"*"}})");
@@ -298,6 +325,7 @@ int main() {
         Legacy();
         DependencyOrder();
         HostRequirements();
+        BuildVariants();
         InterfaceEligibility();
         BadGraph();
         Conflicts();

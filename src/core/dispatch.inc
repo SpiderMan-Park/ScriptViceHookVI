@@ -55,8 +55,8 @@ uint64_t* ApiNativeCall() {
     }
     if(s.error)return s.result;
     if(g->waitHash && s.hash==g->waitHash){
-        if(!FiberScheduler::InScript())s.error=SHVI_E_NOT_READY;
-        else {WaitInScript(s.n?static_cast<DWORD>(s.args[0]):0);s={};}
+        if (!WaitInScript(s.n?static_cast<DWORD>(s.args[0]):0)) s.error=SHVI_E_NOT_READY;
+        else s={};
         return s.result;
     }
     if(g->adapter){
@@ -98,8 +98,7 @@ int ApiNativeExists(uint64_t key) {
 }
 void ApiScriptWait(uint32_t ms){
     staging={};
-    if(!FiberScheduler::InScript()){staging.error=SHVI_E_NOT_READY;return;}
-    WaitInScript(ms);
+    if(!WaitInScript(ms)){staging.error=SHVI_E_NOT_READY;return;}
     staging={};
 }
 // No global array exists on VI. A mod can explicitly create a local token for an aligned,

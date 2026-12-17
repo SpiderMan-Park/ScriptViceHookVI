@@ -4,9 +4,9 @@
 
 Load ASI mods for GTA VI offline story mode under Larp on Windows x64. The runtime fits in one DLL. Install the plugins you want separately.
 
-[**Download the runtime**](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-Runtime.zip) · [SDK for mod authors](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-SDK.zip) · [2.0.0-rc.1 release notes and checksums](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.1)
+[**Published RC1 runtime**](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-Runtime.zip) · [RC1 SDK](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-SDK.zip) · [2.0.0-rc.1 release notes and checksums](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.1)
 
-**Prerelease.** Tested with Larp 1.3.0 and Scarlett 1.0.2.1 (build `1794606036`). Other title builds have no verified profile. GTA V ASIs are incompatible. Only use trusted mods. Each ASI runs native code inside Larp.
+**2.0.0-rc.3 development build.** RC3 passed offline tests. The separate RC1 in-game run used Larp 1.3.0 and Scarlett 1.0.2.1 (build `1794606036`). Other title builds have no verified profile. GTA V ASIs are incompatible. Only use trusted mods. Each ASI runs native code inside Larp.
 
 ## Install or upgrade
 
@@ -44,7 +44,11 @@ The [SDK guide](docs/SDK.md) starts with a plugin that logs one line on the firs
 | Use the SHVI 1.18 C ABI, native calls, entities, input or rendering | [Plugin guide](docs/PLUGINS.md) · [C++ examples](sdk/examples/native) |
 | Check capabilities, diagnose loading and reserve a shared key | [Optional services](docs/SERVICES.md) |
 | Share named files with other plugins | [Read-only data packs](docs/RESOURCES.md) |
-| Build a Lua or C# tick and logging bridge | [Scripting examples](docs/SCRIPTING.md) |
+| Read verified loose files directly from the DLL | [Mount service](docs/MOUNT.md) |
+| Use VISE guest events, fibers, HUD drawing or key callbacks | [VISE 1.4 subset](docs/VISE.md) · [Sample tests](docs/THIRD_PARTY_TESTS.md) |
+| Use the optional Lua and C# bridges for multiple scripts, timers, counters and notifications | [Scripting examples](docs/SCRIPTING.md) |
+| Check a DUET installation, import characters or stage loose files | [DUET preflight](docs/DUET.md) · [Pack tools](docs/PACKS.md) |
+| Inspect ASI packages and review results from 32 binaries | [Compatibility survey](docs/SURVEY.md) |
 | Inspect an ASI without running it or look up a native | [Offline checker](docs/CHECKER.md) |
 
 Version 2.0 keeps the SHVI 1.18 table and adds separately versioned services. VISE guest support is opt-in and limited to a subset. Packs supply data to cooperating plugins. They do not replace game archives or provide VISE-VFS. See [validation and known limits](docs/VALIDATION.md) for the tested combinations.
@@ -63,6 +67,8 @@ cmake --preset test
 cmake --build --preset test
 ctest --preset test
 ```
+
+To include prebuilt scripting bridges, follow the [bridge build guide](docs/SCRIPTING.md) with output folders `build/release/lua` and `build/release/csharp`. Run `python -B tools/package_release.py --bridges` after both tests pass. Without the flag the SDK contains source examples only.
 
 The DLL is in `build/release`. The packager checks the embedded source, licenses and catalog, then writes both ZIPs to `dist/`. See [architecture](docs/ARCHITECTURE.md) for the module boundaries and build inputs.
 

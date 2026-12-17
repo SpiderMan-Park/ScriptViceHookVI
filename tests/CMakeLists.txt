@@ -17,7 +17,7 @@ set_tests_properties(core PROPERTIES TIMEOUT 120)
 
 add_executable(shvi_overlay_warp overlay/warp_test.cpp)
 target_link_libraries(shvi_overlay_warp PRIVATE runtime)
-foreach(mode IN ITEMS early late fp16 fault drawfault closefault disable stale recreate image)
+foreach(mode IN ITEMS early late fp16 fault drawfault closefault disable stale recreate image hud)
     add_test(NAME warp_${mode} COMMAND shvi_overlay_warp ${mode})
     set_tests_properties(warp_${mode} PROPERTIES TIMEOUT 120 RESOURCE_LOCK shvi_warp)
 endforeach()
@@ -43,6 +43,8 @@ set_property(SOURCE "${SHVI_RC_FILE}" APPEND PROPERTY OBJECT_DEPENDS "${SHVI_ARC
 add_dependencies(pipeline shvi_resources)
 target_link_libraries(pipeline PRIVATE runtime)
 add_test(NAME profile_fixture COMMAND pipeline)
+add_test(NAME guest_contract COMMAND pipeline guest)
+set_tests_properties(guest_contract PROPERTIES TIMEOUT 60 RESOURCE_LOCK shvi_warp)
 set_tests_properties(profile_fixture PROPERTIES TIMEOUT 30)
 
 add_executable(larp_layout boot.cpp)
@@ -83,27 +85,44 @@ target_link_libraries(plugin_plan_tests PRIVATE runtime)
 add_test(NAME plugin_manifests COMMAND plugin_plan_tests)
 
 add_library(guest_fixture MODULE guest.cpp)
-target_link_libraries(guest_fixture PRIVATE shvi_vise)
+target_link_libraries(guest_fixture PRIVATE shvi_vise ScriptViceHookVI::sdk)
 add_library(service_fixture MODULE service_plugin.cpp)
 target_link_libraries(service_fixture PRIVATE ScriptViceHookVI::sdk)
 set_target_properties(guest_fixture service_fixture PROPERTIES PREFIX "" SUFFIX ".asi")
 add_executable(service_host service_host.cpp)
 target_include_directories(service_host PRIVATE "${shvi_test_src}")
-target_link_libraries(service_host PRIVATE ScriptViceHookVI::sdk)
+target_link_libraries(service_host PRIVATE ScriptViceHookVI::sdk psapi)
 add_dependencies(service_host ScriptHookVI guest_fixture service_fixture)
 add_test(NAME service_host COMMAND service_host $<TARGET_FILE:ScriptHookVI>
     $<TARGET_FILE:service_fixture> $<TARGET_FILE:guest_fixture>)
 set_tests_properties(service_host plugin_manifests PROPERTIES TIMEOUT 45)
+add_test(NAME host_endurance COMMAND service_host $<TARGET_FILE:ScriptHookVI>
+    $<TARGET_FILE:service_fixture> $<TARGET_FILE:guest_fixture> 2)
+set_tests_properties(host_endurance PROPERTIES TIMEOUT 30)
 
 add_executable(resource_service_tests resource_service.cpp)
 target_link_libraries(resource_service_tests PRIVATE runtime)
 add_test(NAME resource_packs COMMAND resource_service_tests)
+add_executable(mount_service_tests mount_service.cpp)
+target_link_libraries(mount_service_tests PRIVATE runtime)
+add_test(NAME mount_service COMMAND mount_service_tests)
+set_tests_properties(mount_service PROPERTIES TIMEOUT 90)
+add_test(NAME mount_roundtrip COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/mount_roundtrip.py" $<TARGET_FILE:ScriptHookVI>)
+set_tests_properties(mount_roundtrip PROPERTIES TIMEOUT 60)
 set_tests_properties(resource_packs PROPERTIES TIMEOUT 90)
 
 add_test(NAME sdk_checker COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/check_sdk.py" $<TARGET_FILE:service_fixture>
     $<TARGET_FILE:guest_fixture> $<TARGET_FILE:mixed>)
 set_tests_properties(sdk_checker PROPERTIES TIMEOUT 30)
+add_test(NAME duet_preflight COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/check_duet.py" $<TARGET_FILE:guest_fixture>)
+add_test(NAME pack_compiler COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/check_packs.py")
+set_tests_properties(duet_preflight pack_compiler PROPERTIES TIMEOUT 45)
+
+include(duet_loader.cmake)
 
 # Keep the version consumers in sync even on localized MSVC installations
 # whose showIncludes output cannot be decoded by the build tool.

@@ -12,5 +12,7 @@
   <ItemGroup>
     <Compile Include="Entry.cs" />
     <Compile Include="Script.cs" />
+    <Compile Include="Scripts/*.cs" Condition="'$(BridgeChecks)' != 'true'" />
+    <Compile Include="BridgeChecks.cs" Condition="'$(BridgeChecks)' == 'true'" />
   </ItemGroup>
 </Project>

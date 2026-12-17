@@ -56,6 +56,7 @@ Save a single UTF-8 JSON object of at most 64 KiB. A UTF-8 byte order mark is al
 | `api` | String | Exactly `"auto"` (default), `"shvi"` or `"vise"`. |
 | `minAbi` | String | Required ScriptViceHookVI API major and minimum minor, for example `"1.18"`. The major must match. |
 | `gameBuild` | Number | Exact positive build ID reported by the host. The supported Larp profile uses `1794606036`. |
+| `gameBuilds` | Array of numbers | RC2 accepts 1 to 32 unique positive build IDs. Use this or `gameBuild`, never both. |
 | `capabilities` | Array of strings | Every named host capability must be available. |
 | `dependencies` | Object | Map of plugin IDs to minimum versions or `"*"`. Each provider must initialize successfully. |
 | `conflicts` | Array of strings | IDs of plugins that cannot run alongside this plugin. |
@@ -64,13 +65,17 @@ IDs and capability names use 1 to 64 ASCII characters. Start with a letter or di
 
 Build IDs and version components fit in unsigned 32-bit integers. Write decimal digits without leading zeroes, signs or exponents. The ABI major must be positive. Version ranges, prerelease suffixes and wildcards inside version numbers are unsupported.
 
+## Build-specific alternatives
+
+A mod author can distribute two ASIs with the same plugin ID when their build sets do not overlap. For example, one portable fixture declares `"gameBuilds": [732, 733]` and the other declares `"gameBuild": 734`. All consumers can keep the same provider ID. The host filters builds before reserving IDs and rejects ambiguous matches. When no variant matches, dependents cannot start. These numbers are test host keys. Only the integrated profile for build 1794606036 is available.
+
 ## Interfaces and capabilities
 
 - `auto` accepts the standard `shvi_plugin_load` entry point and compatible legacy direct registrations.
 - `shvi` requires `shvi_plugin_load`. See the [plugin guide](PLUGINS.md) for the callback contract.
-- `vise` explicitly selects the offline VISE 1.1 guest subset and requires `vise_plugin_init`. The runtime declines this path when a separate VISE core already owns it. A VISE guest still needs to check which functions are supported.
+- `vise` explicitly selects the offline [VISE 1.0 through 1.4 guest subset](VISE.md) and requires `vise_plugin_init`. The runtime declines this path when a separate VISE core already owns it. A VISE guest still needs to check which functions are supported.
 
-Choose the required features individually. The host reports `script_tick`, `diagnostics` and `claims`. Depending on the session, it can also offer `natives`, `resources`, `keyboard`, `entities` and `present`. A capability indicates that its service is available. Check individual native calls and their return values at runtime.
+Choose the required features individually. The host reports `script_tick`, `diagnostics` and `claims`. Depending on the session, it can also offer `natives`, `resources`, `mount`, `keyboard`, `entities` and `present`. The [mount service](MOUNT.md) requires a verified stage. Check individual native calls and their return values at runtime. VISE capability names such as `fibers` and `overlay_draw` belong to the guest's own capability query.
 
 One host identifier is active at a time. Use `host.larp` for the integrated Larp profile or `host.vise` for a session driven by an external VISE callback host. The optional cooperative host accepts only plugins explicitly requiring `host.portable`. A plugin that specifies this identifier will be rejected by other hosts. The `api` selector and the host identifier describe different sides of the connection. A VISE guest running under Larp selects `"api": "vise"` and can require `"host.larp"`.
 

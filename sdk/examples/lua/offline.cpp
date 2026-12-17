@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <shvi/shvi.h>
 #include <cstdio>
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -54,9 +56,130 @@ int failure(int line, const char* expression) {
     return 1;
 }
 #define REQUIRE(expr) do { if (!(expr)) return failure(__LINE__, #expr); } while (0)
+
+std::array<int, 3> queries{};
+std::vector<std::string> notices;
+bool bad_request{};
+int query_pool(uint32_t kind, shvi_entity_ref* refs, int capacity) {
+    if (blocked || kind >= queries.size() || refs || capacity) {
+        bad_request = true;
+        return SHVI_E_INVALID_ARG;
+    }
+    ++queries[kind];
+    if (kind == SHVI_ENTITY_PED) return 0;
+    return kind == SHVI_ENTITY_VEHICLE ? 7 : SHVI_E_UNSUPPORTED;
+}
+int post_notice(const char* text, int32_t ms) {
+    if (blocked || !text || ms != 1250) {
+        bad_request = true;
+        return SHVI_E_INVALID_ARG;
+    }
+    notices.emplace_back(text);
+    return SHVI_OK;
+}
+int matches(const char* fragment) {
+    return static_cast<int>(std::count_if(log_lines.begin(), log_lines.end(),
+        [&](const auto& message) { return message.find(fragment) != std::string::npos; }));
+}
+bool logged(const std::string& line) {
+    return std::count(log_lines.begin(), log_lines.end(), line) == 1;
+}
+
+int check_scripts(fs::path file) {
+#ifndef TEST_MANAGED
+    const auto root = fs::current_path() /
+        ("scripts-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+    const auto scripts = root / "LuaScripts";
+    REQUIRE(fs::create_directories(scripts));
+    REQUIRE(fs::copy_file(file, root / file.filename()));
+    file = root / file.filename();
+    auto write = [&](const char* name, const char* code) {
+        std::ofstream out(scripts / name, std::ios::binary);
+        out << code;
+        out.close();
+        return !!out;
+    };
+    REQUIRE(write("BrokenStart.lua", "shvi.count('ped')"));
+    REQUIRE(write("BrokenTick.lua", "return function() while true do end end"));
+    REQUIRE(write("BadMessage.lua", "return function() return string.rep('a',1025) end"));
+    REQUIRE(write("BadDelay.lua", "return function() shvi.after_ticks(0) end"));
+    REQUIRE(write("Observer.lua", R"(counter = 0
+        return function(tick)
+            counter = counter + 1
+            assert(counter == tick)
+            return string.format("Observer %d %d", tick, shvi.count("vehicle") or -1)
+        end)"));
+    REQUIRE(write("Pulse.lua", R"(return function(tick, build)
+        assert(not counter and build == 1794606036)
+        local count = shvi.count("vehicle")
+        assert(shvi.count("object") == nil)
+        assert(shvi.count("ped") == (count and 0 or nil))
+        assert(not shvi.notify("bad\0text") and not shvi.notify("\255"))
+        assert(not shvi.notify("bad duration", 0))
+        assert(not shvi.notify(string.rep("a",257)))
+        assert(shvi.notify("Pulse",1250) == (count ~= nil) and not shvi.notify("repeat"))
+        shvi.after_ticks(3)
+        return string.format("Pulse %d %d", tick, count or -1)
+    end)"));
+#endif
+    HMODULE module = LoadLibraryW(file.c_str());
+    REQUIRE(module);
+    auto load = reinterpret_cast<shvi_plugin_load_fn>(GetProcAddress(module, "shvi_plugin_load"));
+    auto unload = reinterpret_cast<shvi_plugin_unload_fn>(GetProcAddress(module, "shvi_plugin_unload"));
+    REQUIRE(load && unload);
+    for (int pass = 0; pass < 3; ++pass) {
+        auto api = make_api();
+        api.world_get_all = query_pool;
+        api.notify = post_notice;
+        // Leave trap functions in the missing tail. The bridges must honor both guards.
+        if (pass == 1) api.size = offsetof(shvi_api, world_get_all);
+        if (pass == 2) api.abi_minor = 1;
+        notices.clear();
+        log_lines.clear();
+        queries = {};
+        REQUIRE(load(&api) == SHVI_OK && callback && owner);
+        REQUIRE(matches("BrokenStart") == 1 && notices.empty() && !queries[1]);
+        for (int tick = 1; tick <= 7; ++tick) {
+            blocked = true;
+            size_t before = log_lines.size();
+            callback(argument);
+            REQUIRE(log_lines.size() == before);
+            blocked = false;
+            callback(argument);
+            auto suffix = std::to_string(tick) + (pass == 0 ? " 7" : " -1");
+            REQUIRE(logged("Observer " + suffix));
+            REQUIRE(logged("Pulse " + suffix) == (tick % 3 == 1));
+        }
+        REQUIRE(!bad_request && matches("Observer ") == 7 && matches("Pulse ") == 3);
+        REQUIRE(queries[0] == (pass == 0 ? 3 : 0));
+        REQUIRE(queries[1] == (pass == 0 ? 7 : 0));
+        REQUIRE(queries[2] == (pass == 0 ? 3 : 0));
+        REQUIRE(notices.size() == (pass == 0 ? 3 : 0));
+        for (const auto& text : notices) REQUIRE(text == "Pulse");
+        REQUIRE(matches("BadDelay") == 1 && matches("BadMessage") == 1);
+#ifdef TEST_MANAGED
+        REQUIRE(matches("BrokenTick] tick failed") == 1 && matches("BrokenTick] dispose failed") == 1);
+#else
+        REQUIRE(matches("BrokenTick") == 1 && matches("instruction limit") == 1);
+#endif
+        unload();
+        REQUIRE(!callback && !owner && unregisters == pass + 1);
+    }
+#ifndef TEST_MANAGED
+    // Adding eleven files brings the total from six to seventeen.
+    for (int i = 0; i < 11; ++i)
+        REQUIRE(write((std::to_string(i) + ".lua").c_str(), "return function() end"));
+    auto api = make_api();
+    REQUIRE(load(&api) == SHVI_E_FAILED && !callback && !owner && matches("more than 16") == 1);
+#endif
+    REQUIRE(FreeLibrary(module));
+    std::printf("PASS %s: isolated scripts, delayed ticks, pool snapshots, notices, ABI fallback\n", language);
+    return 0;
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring(argv[2]) == L"--features") return check_scripts(fs::absolute(argv[1]));
     REQUIRE(argc == 2);
     const fs::path file = fs::absolute(argv[1]);
     auto api = make_api();
@@ -98,6 +221,18 @@ int wmain(int argc, wchar_t** argv) {
         REQUIRE(log_lines[1] == std::string(language) + " tick 600 | build 1794606036 | calls 600");
         std::puts(log_lines[0].c_str());
         std::puts(log_lines[1].c_str());
+        // Accelerated calls test state and cadence. No real-time clock is simulated.
+        for (int batch = 2; batch <= 1000; ++batch) {
+            blocked = true;
+            callback(argument);
+            blocked = false;
+            for (int i = 0; i < 600; ++i) callback(argument);
+            REQUIRE(log_lines.size() == static_cast<size_t>(batch + 1));
+            const auto count = std::to_string(batch * 600);
+            REQUIRE(log_lines.back() == std::string(language) + " tick " + count +
+                    " | build 1794606036 | calls " + count);
+        }
+        std::puts(log_lines.back().c_str());
         unload();
         unload();
         REQUIRE(!callback && !owner && unregisters == pass);

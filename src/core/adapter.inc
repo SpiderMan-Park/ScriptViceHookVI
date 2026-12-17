@@ -30,6 +30,7 @@ static void StopCallbackHost(){
     for(auto i=g->plugins.rbegin();i!=g->plugins.rend();++i)if(i->module)UnloadPlugin(*i);
     WithdrawServices();
     resources::Stop();
+    mount::Stop();
     portableThread=0;
     delete std::exchange(g,nullptr);
     draw::FinishTick(false);staging={};pendingStop=false;
@@ -43,6 +44,7 @@ static void VISE_CALL HostStep(void*,double){
     busyTick=true;
     ++g->frameNo;g->scriptTid=GetCurrentThreadId();
     t_inTickCallback=true;
+    DrainGuestEvents();
     g->tickCallbacks.RunAfter(ResetDispatch);
     t_inTickCallback=false;
     if(!pendingStop)g->scheduler.Tick();

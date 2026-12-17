@@ -35,7 +35,7 @@ struct Value {
 
 class Parser {
 public:
-    explicit Parser(std::string_view t) : t_(t) {}
+    explicit Parser(std::string_view t, bool strict = false) : t_(t), strict_(strict) {}
     std::optional<Value> Run(std::string* err) {
         Value v;
         Ws();
@@ -59,6 +59,7 @@ private:
         ++i_;
         while (i_ < t_.size() && t_[i_] != '"') {
             char c = t_[i_++];
+            if (strict_ && static_cast<unsigned char>(c)<32) return Fail("control in string");
             if (c != '\\') { out->push_back(c); continue; }
             if (i_ >= t_.size()) return Fail("bad escape");
             char e = t_[i_++];
@@ -71,6 +72,8 @@ private:
                 case 'f': out->push_back('\f'); break;
                 case 'u': {
                     if (i_ + 4 > t_.size()) return Fail("bad \\u escape");
+                    if (strict_ && t_.substr(i_,4).find_first_not_of("0123456789abcdefABCDEF")!=t_.npos)
+                        return Fail("bad Unicode escape");
                     unsigned cp = static_cast<unsigned>(std::strtoul(std::string(t_.substr(i_, 4)).c_str(), nullptr, 16));
                     i_ += 4;
                     if (cp < 0x80) out->push_back(static_cast<char>(cp));
@@ -136,11 +139,33 @@ private:
         if (s == i_) return Fail("unexpected character");
         v->kind = Value::Kind::Number;
         v->str = std::string(t_.substr(s, i_ - s));
+        if (strict_ && !Number(v->str)) return Fail("invalid number");
         v->num = std::strtod(v->str.c_str(), nullptr);
         return true;
     }
 
+    static bool Number(std::string_view t) {
+        auto take=[&](char c) {
+            if (t.empty() || t.front()!=c) return false;
+            t.remove_prefix(1);
+            return true;
+        };
+        auto digits=[&] {
+            const auto start=t.size();
+            while (!t.empty() && t.front()>='0' && t.front()<='9') t.remove_prefix(1);
+            return start!=t.size();
+        };
+        take('-');
+        if (!take('0') && !digits()) return false;
+        if (take('.') && !digits()) return false;
+        if (take('e') || take('E')) {
+            if (!take('+')) take('-');
+            if (!digits()) return false;
+        }
+        return t.empty();
+    }
     std::string_view t_;
+    bool strict_;
     std::size_t i_ = 0;
     std::string msg_;
 };

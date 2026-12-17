@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -112,6 +113,12 @@ struct Chain {
     ID3D12PipelineState* compositePso = nullptr;
 };
 
+struct HudBinding {
+    shvi_vise_hud_fn fn;
+    void* user;
+    std::uintptr_t id;
+};
+
 struct Global {
     std::recursive_mutex mu;  // present / resize / status / callbacks
     draw::DrawList* list = nullptr;
@@ -138,6 +145,8 @@ struct Global {
     bool disabled = false;
     std::uint64_t frames = 0;
     std::vector<std::pair<PresentFn, void*>> callbacks;
+    std::vector<HudBinding> hud;
+    std::uintptr_t hudSequence = 0;
     bool testPattern = false;
     bool enabled = true;          // SetEnabled: false = pass straight through
     bool faultNextFrame = false;  // testing::FaultNextFrame
@@ -831,6 +840,136 @@ void RunCallbacks(const PresentContext& ctx) {
     }
 }
 
+// The host owns the draw list. A per-call cookie rejects a saved table on a
+// later frame, in another callback, or on the wrong thread without dereferencing
+// an untrusted context pointer. Never transfer the ImGui context to the guest.
+struct HudCanvas {
+    void* token;
+    ImDrawList* list;
+    ImFont* font;
+    float baseSize;
+    unsigned operations = 4096;
+    std::size_t bytes = 32768;
+};
+thread_local HudCanvas* hudFrame = nullptr;
+
+HudCanvas* Canvas(void* token) {
+    if (!hudFrame || !token || token != hudFrame->token || !hudFrame->operations) return nullptr;
+    --hudFrame->operations;
+    return hudFrame;
+}
+
+bool HudCoord(float value) {
+    return std::isfinite(value) && std::abs(value) <= 1048576.0f;
+}
+
+ImU32 HudColor(float r, float g, float b, float a) {
+    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a) || a <= 0)
+        return 0;
+    return ImGui::ColorConvertFloat4ToU32({r, g, b, a});
+}
+
+void HudBox(void* token, float x, float y, float w, float h, ImU32 color, float rounding, float thickness) {
+    auto* frame = Canvas(token);
+    if (!frame || !(color & IM_COL32_A_MASK) || !HudCoord(x) || !HudCoord(y) ||
+        !HudCoord(w) || !HudCoord(h) || w <= 0 || h <= 0 || !std::isfinite(rounding)) return;
+    rounding = std::clamp(rounding, 0.0f, std::min(w, h) * 0.5f);
+    if (thickness > 0)
+        frame->list->AddRect({x, y}, {x + w, y + h}, color, rounding, thickness);
+    else
+        frame->list->AddRectFilled({x, y}, {x + w, y + h}, color, rounding);
+}
+
+void VISE_CALL HudRect(void* token, float x, float y, float w, float h, float r, float g, float b,
+                       float a, float rounding) {
+    HudBox(token, x, y, w, h, HudColor(r, g, b, a), rounding, 0);
+}
+
+void VISE_CALL HudOutline(void* token, float x, float y, float w, float h, float r, float g, float b,
+                          float a, float rounding, float thickness) {
+    if (thickness > 0 && thickness <= 512)
+        HudBox(token, x, y, w, h, HudColor(r, g, b, a), rounding, thickness);
+}
+
+void VISE_CALL HudLine(void* token, float x1, float y1, float x2, float y2, float r, float g, float b,
+                       float a, float thickness) {
+    auto* frame = Canvas(token);
+    if (!frame || !HudCoord(x1) || !HudCoord(y1) || !HudCoord(x2) || !HudCoord(y2) ||
+        (x1 == x2 && y1 == y2) || !(thickness > 0 && thickness <= 512)) return;
+    const auto color = HudColor(r, g, b, a);
+    if (color & IM_COL32_A_MASK) frame->list->AddLine({x1, y1}, {x2, y2}, color, thickness);
+}
+
+float HudSize(HudCanvas& frame, vise_str_view_t text, float scale) {
+    if (!text.data || !text.len || text.len > 4096 || text.len > frame.bytes) return 0;
+    frame.bytes -= text.len;
+    const float pixels = frame.baseSize * scale;
+    if (!(pixels >= 1 && pixels <= 128) || std::memchr(text.data, '\0', text.len) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data, static_cast<int>(text.len),
+                             nullptr, 0)) return 0;
+    return std::round(pixels);
+}
+
+void VISE_CALL HudText(void* token, float x, float y, vise_str_view_t text, float scale,
+                       float r, float g, float b, float a, int32_t align) {
+    auto* frame = Canvas(token);
+    if (!frame || !HudCoord(x) || !HudCoord(y) || align < 0 || align > 2) return;
+    const auto color = HudColor(r, g, b, a);
+    if (!(color & IM_COL32_A_MASK)) return;
+    const float size = HudSize(*frame, text, scale);
+    if (size == 0) return;
+    const char* end = text.data + text.len;
+    if (align) {
+        const float width = frame->font->CalcTextSizeA(size, FLT_MAX, 0, text.data, end).x;
+        x -= align == 1 ? width * 0.5f : width;
+    }
+    frame->list->AddText(frame->font, size, {x, y}, color, text.data, end);
+}
+
+void VISE_CALL HudMeasure(void* token, vise_str_view_t text, float scale, float* width, float* height) {
+    auto* frame = Canvas(token);
+    const float size = frame ? HudSize(*frame, text, scale) : 0;
+    ImVec2 result{};
+    if (size > 0)
+        result = frame->font->CalcTextSizeA(size, FLT_MAX, 0, text.data, text.data + text.len);
+    if (width) *width = result.x;
+    if (height) *height = result.y;
+}
+
+struct HudCall {
+    HudBinding binding;
+    shvi_vise_draw_v1 api;
+};
+
+void CallHud(void* data) {
+    const auto* call = static_cast<HudCall*>(data);
+    call->binding.fn(call->binding.user, &call->api);
+}
+
+void RunHud(ImDrawList* list, ImVec2 viewport) {
+    if (G->hud.empty()) return;
+    // Overlay mutex held. Respect removals from earlier callbacks in the
+    // snapshot. Registrations made during this frame start on the next one.
+    const auto callbacks = G->hud;
+    for (const auto& binding : callbacks) {
+        auto current = [&](const HudBinding& item) { return binding.id == item.id; };
+        if (!G->enabled || std::none_of(G->hud.begin(), G->hud.end(), current)) continue;
+        HudCanvas frame{reinterpret_cast<void*>(++G->hudSequence), list, ImGui::GetFont(), ImGui::GetFontSize()};
+        HudCall call{binding, {sizeof(shvi_vise_draw_v1), frame.token, viewport.x, viewport.y,
+                               HudRect, HudOutline, HudLine, HudText, HudMeasure}};
+        DWORD code = 0;
+        void* address = nullptr;
+        HudCanvas* previous = std::exchange(hudFrame, &frame);
+        const bool ok = SehRun(CallHud, &call, &code, &address);
+        hudFrame = previous;
+        if (!ok) {
+            std::erase_if(G->hud, current);
+            SHVI_LOG("overlay: HUD callback faulted (0x%08lX at %s), unregistered",
+                     static_cast<unsigned long>(code), ModuleRva(address).c_str());
+        }
+    }
+}
+
 void DrawFrame(void* p) {
     auto* a = static_cast<FrameArgs*>(p);
     Chain& c = G->chain;
@@ -923,6 +1062,7 @@ void DrawFrame(void* p) {
     ImGui::NewFrame();
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     if (frame && !stale) DrawItems(c, dl, *frame, a->views, float(d.Width), float(d.Height));
+    RunHud(dl, io.DisplaySize);
     if (G->testPattern) dl->AddRectFilled(ImVec2(8, 8), ImVec2(72, 40), IM_COL32(255, 0, 255, 255));
     ImGui::Render();
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), c.list);
@@ -1380,6 +1520,29 @@ int UnregisterPresent(PresentFn fn, void* user) {
         }
     }
     return SHVI_E_INVALID_ARG;
+}
+
+int RegisterHud(shvi_vise_hud_fn fn, void* user) {
+    if (!fn || !G) return SHVI_E_INVALID_ARG;
+    std::lock_guard lock(G->mu);
+    for (const auto& item : G->hud)
+        if (item.fn == fn && item.user == user) return SHVI_E_INVALID_ARG;
+    if (G->hud.size() >= 128) return SHVI_E_FAILED;
+    try {
+        G->hud.push_back({fn, user, ++G->hudSequence});
+        return SHVI_OK;
+    } catch (...) {
+        return SHVI_E_FAILED;
+    }
+}
+
+int UnregisterHud(shvi_vise_hud_fn fn, void* user) {
+    if (!fn || !G) return SHVI_E_INVALID_ARG;
+    std::lock_guard lock(G->mu);
+    const auto removed = std::erase_if(G->hud, [&](const HudBinding& item) {
+        return item.fn == fn && item.user == user;
+    });
+    return removed ? SHVI_OK : SHVI_E_INVALID_ARG;
 }
 
 void SetEnabled(bool on) {

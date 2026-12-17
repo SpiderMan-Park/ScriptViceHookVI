@@ -1,0 +1,1 @@
+Example payload for the read-only mount service.

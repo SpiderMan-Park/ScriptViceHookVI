@@ -26,6 +26,7 @@ Call this from a gameplay tick. During plugin initialization the session can sti
 | `shvi.runtime` v1 | Session, capabilities, plugin diagnostics and claims | [services.h](../sdk/include/shvi/services.h) |
 | `shvi.resources` v1 | Enumerate packs, resolve a key and read bytes at a given generation | [resources.h](../sdk/include/shvi/resources.h) |
 | `shvi.host` v1 | Drive an explicit offline callback host | [host.h](../sdk/include/shvi/host.h) |
+| `shvi.mount` v1 | Enumerate and read [verified loose files](MOUNT.md) by path | [mount.h](../sdk/include/shvi/mount.h) |
 
 ## Runtime diagnostics
 
@@ -51,4 +52,10 @@ Use 1 to 95 characters from lowercase ASCII letters, digits, dots, underscores a
 
 **VISE as host** uses the explicit VISE 1.1 callback adapter. The external host provides ticks, enforces offline readiness and can forward supported native calls. Its reported build is a configured target.
 
-**VISE as guest** requires a trusted ASI with `vise_plugin_init` and a sidecar selecting `"api": "vise"`. The guest can log and register at most 32 tick slots during initialization. Check capabilities before resolving names or making supported native calls from a guest tick. The guest subset excludes UI registration, typed interfaces and VFS. The runtime declines guest ownership when it detects an existing VISE core. Do not load the same plugin in two hosts.
+**VISE as guest** requires a trusted ASI with `vise_plugin_init` and a sidecar selecting `"api": "vise"`. The [1.4 guest extension](VISE.md) adds optional event, script, HUD and key interfaces to the earlier metadata and menu-state queries. The bundled 1.1 prefix and the external host adapter are unchanged. Typed interface calls and game VFS remain unavailable. The runtime declines guest ownership when it detects an existing VISE core. Do not load the same plugin in two hosts.
+
+### Guest capabilities and lifetime
+
+- The guest checks `target_image` before requesting the matched image. An unrecognized, portable or blocked session cannot provide one. The `is_menu_open` query reports the SHVI input capture state. The runtime has no VISE menu of its own.
+- With the `overlay` capability the guest may register up to 32 presentation callbacks during initialization. These run after the shared drawing pass on the presentation thread while gameplay is active. The tab label is advisory. There is no shared ImGui tab, draw context or native dispatch from these callbacks.
+- Register callbacks during initialization. Event subscriptions can also change during the session. A busy callback can cause cross-thread removal to return `VISE_ERR_UNAVAILABLE`. Retain user data until successful removal or shutdown. A callback may unregister itself. Stale handles cannot remove a callback in a different slot or guest.

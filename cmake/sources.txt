@@ -11,6 +11,7 @@ resources/library.rc.in
 sdk/CMakeLists.txt
 sdk/include/shvi/host.h
 sdk/include/shvi/larp.h
+sdk/include/shvi/mount.h
 sdk/include/shvi/natives_meta.inc
 sdk/include/shvi/natives_vi.hpp
 sdk/include/shvi/platform.h
@@ -21,6 +22,8 @@ sdk/include/shvi/shvi.hpp
 sdk/include/shvi/ui.hpp
 sdk/include/shvi/version.h
 sdk/include/shvi/vi_ui.hpp
+sdk/include/shvi/vise_draw.h
+sdk/include/shvi/vise_guest.h
 src/core/adapter.inc
 src/core/builtin.cpp
 src/core/builtin.h
@@ -49,6 +52,8 @@ src/core/json.h
 src/core/json_write.h
 src/core/log.cpp
 src/core/log.h
+src/core/mount_service.cpp
+src/core/mount_service.h
 src/core/native_context.h
 src/core/native_table.cpp
 src/core/native_table.h
@@ -79,7 +84,9 @@ src/core/title_finder.h
 src/core/trace.h
 src/core/trampoline.cpp
 src/core/trampoline.h
+src/core/vise_events.h
 src/core/vise_guest.inc
+src/core/vise_tasks.inc
 src/engine/draw.cpp
 src/engine/draw.h
 src/engine/game_code.h

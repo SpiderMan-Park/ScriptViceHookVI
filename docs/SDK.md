@@ -1,6 +1,6 @@
-# ScriptViceHookVI SDK 2.0.0-rc.1
+# ScriptViceHookVI SDK 2.0.0-rc.3
 
-Build a Windows x64 ASI for offline story mode. The SDK targets SHVI C ABI 1.18. The [runtime download](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-Runtime.zip) contains the DLL that loads your plugin. You can build and inspect the examples without installing the runtime or the game.
+Build a Windows x64 ASI for offline story mode. The SDK targets SHVI C ABI 1.18. The separate `ScriptViceHookVI-Runtime.zip` contains the DLL that loads your plugin. You can build and inspect the examples without installing the runtime or the game.
 
 ## First plugin
 
@@ -36,9 +36,12 @@ cmake --build build/vs --config Release
 | Require providers, choose an API or disable an ASI | `docs/MANIFESTS.md` |
 | Read a pack, display an F3 notification or count vehicles | `sdk/examples/native/README.md` and `docs/RESOURCES.md` |
 | Build the optional Lua or C# bridges and test them offline | `docs/SCRIPTING.md` and `sdk/examples/{lua,csharp}` |
+| Inspect a DUET installation, stage loose files and read them through the DLL | `docs/DUET.md`, `docs/PACKS.md` and `docs/MOUNT.md` |
+| Build a VISE guest or check ABI coverage | `docs/VISE.md`, `docs/THIRD_PARTY_TESTS.md` and `sdk/examples/native/VisePulse.cpp` |
+| Check a ZIP without extracting it | `docs/SURVEY.md` and `sdk/tools/survey.py` |
 | Inspect ASIs or search the native catalog | `docs/CHECKER.md`, `sdk/tools/check.py` and `data/vi.json` |
 | Link a supported direct import on Windows | `lib/x64/ScriptHookVI.lib` in the SDK archive. Table plugins do not require it. |
 
 The integrated title profile is Scarlett 1.0.2.1, build 1794606036 under Larp 1.3.0. A handler match alone cannot verify a signature. Preserve both halves of every 16-byte entity reference. A GTA V ASI cannot use this ABI unchanged.
 
-The archive includes source examples only. Do not copy the SDK tree into the game. Only load trusted native code. See `LICENSE`, `NOTICE.txt`, `data/LICENSE` and the license files supplied with the VISE header and Lua sources.
+The release SDK includes prebuilt optional bridges under `bridges/lua/` and `bridges/csharp/`. The C++ examples are source-only. Do not copy the SDK tree into the game. Only load trusted native code. See `LICENSE`, `NOTICE.txt`, `data/LICENSE` and the license files supplied with the VISE header and Lua sources.

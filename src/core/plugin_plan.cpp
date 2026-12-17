@@ -171,7 +171,7 @@ struct Candidate {
     std::map<std::string, Version> minimum;
     std::vector<std::string> conflicts;
     std::array<std::uint32_t, 2> abi{};
-    std::uint32_t build{};
+    std::set<std::uint32_t> builds;
     bool enabled{true};
 
     void Reject(std::string reason) {
@@ -217,9 +217,19 @@ std::string ParseManifest(std::string_view text, Candidate& item) {
         } else if (key == "minAbi") {
             if (!value.IsString() || !Components(value.str, item.abi) || !item.abi[0])
                 return "invalid minAbi, expected major.minor";
-        } else if (key == "gameBuild") {
-            if (value.kind != Value::Kind::Number || !Number(value.str, item.build) || !item.build)
-                return "gameBuild must be a positive 32-bit integer";
+        } else if (key == "gameBuild" || key == "gameBuilds") {
+            if (!item.builds.empty()) return "choose either gameBuild or gameBuilds";
+            auto add = [&](const Value& v) {
+                std::uint32_t build{};
+                return v.kind == Value::Kind::Number && Number(v.str, build) && build &&
+                       item.builds.insert(build).second;
+            };
+            if (key == "gameBuild") {
+                if (!add(value)) return "gameBuild must be a positive 32-bit integer";
+            } else if (value.kind != Value::Kind::Array || value.items.empty() || value.items.size() > 32 ||
+                       !std::all_of(value.items.begin(), value.items.end(), add)) {
+                return "gameBuilds requires 1 to 32 distinct positive 32-bit integers";
+            }
         } else if (key == "capabilities") {
             if (!IdentifierList(value, e.capabilities)) return "invalid or duplicate capabilities";
         } else if (key == "conflicts") {
@@ -270,8 +280,6 @@ void CheckRequirements(Candidate& item, const Host& host, const std::set<std::st
     const auto [major, minor] = item.abi;
     if (major && (major != host.abiMajor || minor > host.abiMinor))
         item.Reject("requires host ABI " + std::to_string(major) + "." + std::to_string(minor));
-    if (item.build && item.build != host.gameBuild)
-        item.Reject("requires game build " + std::to_string(item.build));
     for (const auto& cap : item.entry.capabilities)
         if (!capabilities.contains(cap)) item.Reject("missing host capability: " + cap);
 }
@@ -417,6 +425,14 @@ Plan BuildPlan(const std::filesystem::path& directory, const std::vector<std::ws
         }
         if (e.api == "vise" && !host.allowViseGuest) {
             item.Reject("VISE already owns this guest API");
+            continue;
+        }
+        // Select a build-specific provider before reserving its public ID.
+        // Overlapping variants are still rejected as ambiguous.
+        if (!item.builds.empty() && !item.builds.contains(host.gameBuild)) {
+            item.Reject(item.builds.size() == 1 ?
+                "requires game build " + std::to_string(*item.builds.begin()) :
+                "no plugin variant for game build " + std::to_string(host.gameBuild));
             continue;
         }
         const auto [it, inserted] = ids.emplace(e.id, i);

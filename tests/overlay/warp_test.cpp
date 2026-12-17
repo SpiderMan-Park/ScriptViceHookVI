@@ -9,6 +9,7 @@
 //   shvi_overlay_warp fp16    R16G16B16A16_FLOAT swap chain (scRGB composite)
 //   shvi_overlay_warp fault   a second present callback faults; it is dropped, drawing goes on
 //   shvi_overlay_warp image   ABI 1.11 images: a BMP the test writes, decoded, drawn, tinted, freed
+//   shvi_overlay_warp hud     VISE draw table, frame lifetime, pixels, faults and resize
 #include "core/overlay_d3d12.h"
 #include "engine/draw.h"
 #include "shvi/shvi.h"
@@ -384,9 +385,126 @@ void CheckGameKeepsGoing() {
     CHECK(Frames(5) == 0);
 }
 
+struct HudState {
+    int frames{}, faulty{}, dropped{}, removed{};
+    float width{}, height{}, textWidth{}, textHeight{};
+    shvi_vise_draw_v1 saved{};
+};
+
+void VISE_CALL HudDropped(void* user, const shvi_vise_draw_v1*) {
+    ++static_cast<HudState*>(user)->dropped;
+}
+
+void VISE_CALL HudRemove(void* user, const shvi_vise_draw_v1*) {
+    ++static_cast<HudState*>(user)->removed;
+    CHECK(ov::UnregisterHud(HudDropped, user) == SHVI_OK);
+    CHECK(ov::UnregisterHud(HudRemove, user) == SHVI_OK);
+}
+
+void VISE_CALL HudFault(void* user, const shvi_vise_draw_v1*) {
+    ++static_cast<HudState*>(user)->faulty;
+    RaiseException(0xE0000034, 0, 0, nullptr);
+}
+
+void VISE_CALL HudDraw(void* user, const shvi_vise_draw_v1* draw) {
+    auto& s = *static_cast<HudState*>(user);
+    CHECK(draw && draw->size == 64 && draw->ctx);
+    if (!draw || !draw->ctx) return;
+    auto* ctx = draw->ctx;
+    if (s.frames) {
+        CHECK(s.saved.ctx != ctx);
+        s.saved.draw_rect(s.saved.ctx, 40, 42, 24, 20, 1, 1, 1, 1, 0);
+    }
+    ++s.frames;
+    s.width = draw->viewport_width;
+    s.height = draw->viewport_height;
+    s.saved = *draw;
+    draw->draw_rect(ctx, 10, 10, 30, 24, -1, 2, 0, 1, 4);
+    draw->draw_rect_outline(ctx, 100, 10, 40, 30, 1, 0, 1, 1, 3, 4);
+    draw->draw_line(ctx, 52, 20, 92, 20, 1, 1, 0, 1, 4);
+    draw->draw_rect(ctx, -10, 50, 22, 19, 1, 0, 0, 0.5f, 0);
+    // These should leave the blue background untouched.
+    draw->draw_rect(nullptr, 40, 42, 24, 20, 1, 1, 1, 1, 0);
+    draw->draw_rect(ctx, 40, 42, INFINITY, 20, 1, 1, 1, 1, 0);
+    draw->draw_rect(ctx, 40, 42, 24, 20, NAN, 1, 1, 1, 0);
+    draw->draw_rect(ctx, 64, 42, -24, 20, 1, 1, 1, 1, 0);
+    draw->draw_line(ctx, 40, 55, 65, 55, 1, 1, 1, 1, INFINITY);
+    draw->draw_rect_outline(ctx, 40, 42, 24, 20, 1, 1, 1, 1, 0, -1);
+    float w = -1, h = -1;
+    draw->measure_text(ctx, {nullptr, 10}, 1, &w, &h);
+    CHECK(w == 0 && h == 0);
+    draw->measure_text(ctx, {"X", 9999}, 1, &w, &h);
+    CHECK(w == 0 && h == 0);
+    draw->measure_text(ctx, {"\xFF", 1}, 1, &w, &h);
+    CHECK(w == 0 && h == 0);
+    draw->measure_text(ctx, {"X", 1}, NAN, &w, &h);
+    CHECK(w == 0 && h == 0);
+    const char bytes[] = {'H', 'U', 'D'};
+    const vise_str_view_t label{bytes, sizeof(bytes)};
+    draw->measure_text(ctx, label, 1, &s.textWidth, &s.textHeight);
+    CHECK(s.textWidth > 0 && s.textWidth < 70 && s.textHeight > 0 && s.textHeight < 40);
+    draw->draw_text(ctx, 220, 4, label, 1, 1, 1, 1, 1, 1);
+}
+
+void HudPixels(const HudState& s) {
+    CHECK(IsColor(ReadPixel(20, 20), 0, 255, 0, 255));
+    CHECK(IsColor(ReadPixel(120, 10), 255, 0, 255, 255));
+    CHECK(IsColor(ReadPixel(120, 25), 0, 0, 255, 255));
+    CHECK(IsColor(ReadPixel(75, 20), 255, 255, 0, 255));
+    CHECK(IsColor(ReadPixel(55, 55), 0, 0, 255, 255));
+    CHECK(Near(ReadPixel(5, 54), 128, 0, 127, 3));
+    bool left = false, right = false;
+    for (UINT y = 4; y < 44 && !(left && right); ++y) {
+        for (UINT x = 180; x < 260; ++x) {
+            const auto pixel = ReadPixel(x, y);
+            if (pixel.r < 64 || pixel.g < 64) continue;
+            CHECK(std::fabs(float(x) - 220) <= s.textWidth * 0.5f + 2);
+            if (x < 220) left = true;
+            else right = true;
+        }
+    }
+    CHECK(left && right);
+}
+
+int HudMode() {
+    HudState state;
+    CHECK(ov::RegisterHud(nullptr, nullptr) == SHVI_E_INVALID_ARG);
+    CHECK(ov::RegisterHud(HudRemove, &state) == SHVI_OK);
+    CHECK(ov::RegisterHud(HudDropped, &state) == SHVI_OK);
+    CHECK(ov::RegisterHud(HudFault, &state) == SHVI_OK);
+    CHECK(ov::RegisterHud(HudDraw, &state) == SHVI_OK);
+    CHECK(ov::RegisterHud(HudDraw, &state) == SHVI_E_INVALID_ARG);
+    if (int rc = Frames(3)) return rc;
+    CHECK(!ov::GetStatus().disabled && state.frames == 3 && state.width == 640 && state.height == 360);
+    CHECK(state.faulty == 1 && state.dropped == 0 && state.removed == 1);
+    CHECK(ov::UnregisterHud(HudFault, &state) == SHVI_E_INVALID_ARG);
+    float w = -1, h = -1;
+    if (state.saved.measure_text) state.saved.measure_text(state.saved.ctx, {"stale", 5}, 1, &w, &h);
+    CHECK(w == 0 && h == 0);
+    HudPixels(state);
+    ov::SetEnabled(false);
+    if (int rc = Frames(2)) return rc;
+    CHECK(state.frames == 3);
+    ov::SetEnabled(true);
+    REQUIRE_HR(g.swapChain->ResizeBuffers(0, 320, 200, DXGI_FORMAT_UNKNOWN, 0));
+    if (int rc = Frames(3)) return rc;
+    CHECK(state.frames == 6 && state.width == 320 && state.height == 200);
+    HudPixels(state);
+    CHECK(ov::UnregisterHud(HudDraw, &state) == SHVI_OK);
+    CHECK(ov::UnregisterHud(HudDraw, &state) == SHVI_E_INVALID_ARG);
+    if (int rc = Frames(2)) return rc;
+    CHECK(state.frames == 6 && !ov::GetStatus().disabled);
+    CHECK(IsColor(ReadPixel(20, 20), 0, 0, 255, 255));
+    return 0;
+}
+
 // The review-fix modes. Runs after the first 10 good frames; returns -1 when the mode is done
 // (success decided by CHECKs), 0 to continue with the common checks, >0 on a fatal error.
 int ExtraMode(const std::string& mode) {
+    if (mode == "hud") {
+        int rc = HudMode();
+        return rc ? rc : -1;
+    }
     if (mode == "image") {
         int rc = ImageMode();
         return rc ? rc : -1;
@@ -518,9 +636,9 @@ int Run(const std::string& mode) {
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "early";
     static const char* modes[] = {"early", "late", "fp16", "fault", "drawfault", "closefault", "disable", "stale",
-                                  "recreate", "image"};
+                                  "recreate", "image", "hud"};
     if (std::find(std::begin(modes), std::end(modes), mode) == std::end(modes)) {
-        std::printf("usage: shvi_overlay_warp early|late|fp16|fault|drawfault|closefault|disable|stale|recreate|image\n");
+        std::printf("usage: shvi_overlay_warp early|late|fp16|fault|drawfault|closefault|disable|stale|recreate|image|hud\n");
         return 2;
     }
     int rc = Run(mode);

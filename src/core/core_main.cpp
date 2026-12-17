@@ -5,9 +5,12 @@
 #include "plugin_plan.h"
 #include "profiles.h"
 #include "resource_service.h"
+#include "mount_service.h"
+#include "vise_events.h"
 #include <shvi/services.h>
 #include <shvi/host.h>
 #include <vise.h>
+#include <shvi/vise_guest.h>
 #include <intrin.h>
 #include "callbacks.h"
 #include "crossmap.h"
@@ -87,8 +90,10 @@ struct Core {
     Denylist denylist;
     NativeIdIndex nativeIds;                   // ABI 1.16 native_hash_from_id; built before plugins load, then read-only
     CallbackList<> tickCallbacks;              // ABI 1.1 tick_register
+    GuestEvents events;
     ReadyGate ready;                           // T2.6: game in play + guard
     CallbackList<std::uint32_t, int> keys;     // keyboard_register
+    std::atomic<uint32_t> keyEpoch{};
     uitex::Registry uiTextures;                // ABI 1.18 ui_texture_*; pumped by OnTick
     std::atomic<HWND> window{nullptr};
     std::atomic<LONG_PTR> origWndProc{0};
@@ -140,6 +145,7 @@ std::atomic<void*> benchmarkPostPhysicsOwner{};  // module that holds the callba
 // ------------------------------------------------------------------ keyboard
 LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     auto orig = reinterpret_cast<WNDPROC>(g->origWndProc.load());
+    if (msg==WM_KILLFOCUS || (msg==WM_ACTIVATEAPP && !w)) ++g->keyEpoch;
     if (auto ev = TranslateKeyMessage(msg, w, l); ev && !g->guard.Latched())
         g->keys.Run(ev->vk, ev->down ? 1 : 0);
     return g->windowAnsi ? CallWindowProcA(orig, hwnd, msg, w, l) : CallWindowProcW(orig, hwnd, msg, w, l);
@@ -208,6 +214,7 @@ void OverlayOffForLatch() {
 
 void RecordCount();
 void ResetDispatch();
+void DrainGuestEvents();
 void ReloadChangedPlugins();  // hot reload, below
 
 void OnTick() {  // game script thread, once per frame
@@ -253,6 +260,7 @@ void OnTick() {  // game script thread, once per frame
     g->scriptTid=GetCurrentThreadId();
     g->notesShown=false;
     t_inTickCallback = true;
+    DrainGuestEvents();
     g->tickCallbacks.RunAfter(ResetDispatch);
     t_inTickCallback = false;
     if (g->guard.Latched()) {
@@ -322,10 +330,13 @@ void ApiModuleUnregister(void* module) {
     }
 }
 // A plugin script ends its open script contexts before it yields (shvi.h script_context_enter).
-void WaitInScript(std::uint32_t ms) {
-    if (!FiberScheduler::InScript()) return;
+thread_local bool guestNoYield=false;
+bool YieldGuestScript(uint32_t ms);
+bool WaitInScript(std::uint32_t ms) {
+    if (!FiberScheduler::InScript() || guestNoYield) return false;
     if (g && g->profile) g->profile->EndScriptContexts();
-    FiberScheduler::Wait(ms);
+    if (!YieldGuestScript(ms)) FiberScheduler::Wait(ms);
+    return true;
 }
 // The two legacy naming sources disagree on these twelve names. The direct name
 // shortcut refuses them. A pinned SHVI SDK can still use its own versioned constants.
@@ -580,7 +591,7 @@ int ApiPedCreate(std::uint64_t model, float x, float y, float z, float heading, 
     GameProfile& p = *g->profile;
     pedcreate::Ops ops;
     ops.blocked = [] { return g->guard.Latched(); };
-    ops.inFiber = [] { return FiberScheduler::InScript(); };
+    ops.inFiber = [] { return FiberScheduler::InScript() && !guestNoYield; };
     ops.supported = [&p] { return p.SupportsPedCreate(); };
     ops.ownerTick = [&p] { return p.OwnerTick(); };
     ops.start = [&p](std::uint64_t m, float px, float py, float pz, float h, std::uint64_t* task) {

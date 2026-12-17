@@ -1,5 +1,47 @@
 # Validation and scope
 
+## 2.0.0-rc.3 offline verification
+
+The Windows x64 build passed 31 CTest cases with the optional DUET test enabled, plus two Lua tests and two C# tests. The suite includes the 18 pack-tool cases, 428 mount checks and 638 VISE guest assertions. One file symlink subcase was skipped because the account lacked Windows privilege 1314. The directory junction and hard link checks ran. Keyboard tests supplied synthetic events directly to the callback list. No game or full character editor was launched.
+
+| Area | Observations |
+| --- | --- |
+| [VISE guest](VISE.md) | Cross-guest events, bounded queues, self-removal, fault isolation, script suspension and cancellation, focus changes and simulated modifier keys passed. A separate hidden-window D3D12 WARP fixture read back HUD pixels. |
+| [Public examples](THIRD_PARTY_TESTS.md) | The same three examples built with several SDK revisions produced 13 accepted combinations through ABI 1.4. Three ABI 1.5 builds rejected the host. Two passes each. The separate [32-file survey](SURVEY.md) remains static. |
+| [DUET](DUET.md) | A source-built loader, the original isolated host check and 26 named native ID checks passed against a synthetic profile. The loader drove a test core for 65 active ticks in each positive case. F8 and character switching remain unverified. |
+| [Mount](MOUNT.md) | The compiler verified five external title targets. The DLL read 46 staged files (39 streams and seven platform files, 27,844,968 bytes). Every size and SHA-256 matched the reference files. A separate test used synthetic vehicle, map and character data. Game-side consumption remains unverified. |
+| Title detection | The SDK identified Scarlett 1.0.2.1 from both a local Larp configuration and a direct title header. Ambiguous and unknown test images failed closed. Only this one game profile is supported. |
+| Archive consumers | All six native examples built from the extracted SDK. MountReader and VisePulse loaded together on the extracted runtime. They completed 120 active ticks and unloaded on both the demo and the 46-file stage. Both prebuilt script bridges ran together for 60,000 active ticks on each of two synthetic build keys. |
+
+The player archive contains one DLL, SHA-256 `17793979d428b62b7b28b4c3d9e91c5902015a3237c243f95687d3ccebf76ec5`. A clean build of its 136 embedded source files passed 896 offline DLL checks and reproduced the source archive SHA-256 `76402f82df0c1c0fc47bcf3c8cd8e5fa133dfbb197394e5a55a814e27bfa988d`. Repackaging the same compiled inputs reproduced both ZIPs byte for byte. Compiler output can vary between builds.
+
+The final DLL ran in the portable host for 900 seconds across 180 start/stop cycles. Both plugins received 3,705,280 active ticks each. The VISE fixture verified a deferred event and fiber step per tick. Sessions alternated matching and mismatched mount builds. The first, highest and last post-stop handle counts were all 138. Private bytes were 7,430,144, 8,458,240 and 8,097,792 respectively. This exercise does not measure game frame rates or establish long-term in-game stability. To repeat it, run the service host command below with 900 seconds and the RC3 fixtures.
+
+To reproduce the optional data comparison, use a private working folder and pass `tests/mount_roundtrip.py` the trusted test DLL. Pass `--stage` for the output of `sdk/tools/mount.py` and `--against` for the reference loose-file tree. Use `--samples` only for a trusted build of the included native examples. Without the options the test constructs synthetic data and loads no plugins.
+
+## 2.0.0-rc.2 offline verification
+
+The RC2 candidate passed 26 CTest cases plus four separate scripting tests. These include hidden-window WARP graphics cases, 247 planner checks and 17 pack-tool cases. The in-process fixture drives VISE tick and presentation registration, callback faults, inactive states and native availability on synthetic data. No RC2 game session was started.
+
+- Four C++ examples and both bridges built from the extracted SDK. The supplied bridge binaries passed the individual lifecycle drivers. Both also loaded together on the extracted runtime, completed 60,000 host ticks on each of two synthetic builds, then unloaded. These fixtures have no game natives or graphics.
+- A read-only check of an existing VISE installation matched 6,829 catalog IDs. Its three character records included one active kit. All 46 expected loose-file hashes and all five declared target-file hashes matched. No assets, local metadata, saves or game binaries are included. This does not validate F8, switching a character or applying assets in the game.
+- The [package survey](SURVEY.md) is static. No third-party ASI was executed.
+- Only one game profile is enabled. The build-specific plugin tests select providers for synthetic host keys. They do not add game profiles.
+
+To reproduce the paired bridge test from an x64 MSVC prompt in the repository, point the second argument to the extracted SDK bridge directory. Only use the two bridges built from trusted source.
+
+```powershell
+cl /nologo /std:c++20 /EHsc /MT /I"sdk/include" tests/bridge_pair.cpp /Fe:build/test/bridge_pair.exe
+build/test/bridge_pair.exe build/test/ScriptHookVI.dll path/to/extracted/sdk-package/bridges
+build/test/tests/service_host.exe build/test/ScriptHookVI.dll build/test/tests/service_fixture.asi build/test/tests/guest_fixture.asi 600
+```
+
+The last command runs the portable host for ten minutes. The host samples private bytes and handle counts after stopping each session. The driver checks callback counts, delivery boundaries, data reads, release of both fixtures and idle session state.
+
+The final RC2 DLL completed 120 portable sessions in 600 seconds. Both fixture plugins received 2,435,584 active ticks each. The first, highest and last post-stop handle counts were 127, 127 and 127. Private bytes were 7,614,464, 8,765,440 and 8,732,672 respectively. These measurements are from the synthetic host. They cannot establish game performance, a leak-free process or long-term stability. A file symlink subtest was skipped due to Windows privilege 1314. The junction checks ran.
+
+The packaged DLL had SHA-256 `eedc659671ba33b87404e2dc7cd2f8511d7e03aff87d045fec2f7431c2b4ae34`. The embedded 130-file source archive rebuilt independently and retained SHA-256 `38f7ebdbc5ee87bbd876b91ba56f3bb627325a400edf3eba1054ddf5d19c8acb`. Repackaging the same compiled inputs reproduced both ZIPs byte for byte.
+
 ## 2.0.0-rc.1 on Larp
 
 The release DLL was tested on December 17, 2026 in a separate Larp 1.3.0 installation with the Series S profile, Scarlett 1.0.2.1 (build `1794606036`) and a copy of the save. Only offline story mode was used. This installation had no VISE core or DUET. No game data, save files or machine logs are distributed.
@@ -45,7 +87,7 @@ python tools/verify_package.py build/test/ScriptHookVI.dll
 | SDK | Static inspection of real ASI fixtures plus invalid input and catalog queries |
 | Distribution | Embedded source files, catalog digest, notices and license texts compared with the checkout |
 
-All 23 CTest cases passed for this candidate. The optional file symlink check could not run without the Windows privilege. NTFS junction tests ran. The extracted SDK built four C++ examples and both script bridges. Both [bridge lifecycle tests](SCRIPTING.md) passed separately.
+RC1 passed the 23 CTest cases included in that version. The optional file symlink check could not run without the Windows privilege. NTFS junction tests ran. The extracted SDK built four C++ examples and both script bridges. Both [bridge lifecycle tests](SCRIPTING.md) passed separately.
 
 WARP runs on Windows and needs an available graphics environment. A clean offline run does not exercise a real title.
 

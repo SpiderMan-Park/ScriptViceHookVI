@@ -175,9 +175,11 @@ void drive(void* data) {
     api->script_wait(0);
     ++p.counter; // Reaching this line after the online transition is a failure.
 }
+#include "vise_pipeline.inc"
+#include "vise_contract.inc"
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
     api = shvi_get_api(1);
     EXPECT(api && shvi_api_compatible(api));
     auto core = std::make_unique<Core>();
@@ -190,29 +192,43 @@ int main() {
     EXPECT(db::Embedded().Valid());
     g->scheduler.SetBoundary(ResetDispatch);
     g->bound.insert(EngineHash("GET_GAME_TIMER"));
+    if (argc==2 && std::string_view(argv[1])=="guest") {
+        const int result=contract::Test();
+        g=nullptr;
+        return result;
+    }
+    ViseGuest guest(GetModuleHandleW(nullptr));
+    guest_test::Start(guest);
     EXPECT(api->script_register(GetModuleHandleW(nullptr), drive, p) == SHVI_OK);
 
     for (int i = 0; i < OnlineGuard::kArmTicks - 1; ++i) OnTick();
     EXPECT(!p->counter);
+    guest_test::Frame(0,0,0);
     p->ready = Readiness::NotReady;
     OnTick();
     EXPECT(p->counter == 0);
     p->ready = Readiness::Ready;
     OnTick();
     EXPECT(p->counter == 1 && p->context == 0 && p->pin == 4312);
+    guest_test::Frame(1,1,1);
     const auto list = draw::List().Front();
     EXPECT(list && list->size() == 2 && list->at(1).text == drawLabel);
     EXPECT(!api->entity_ptr(nullptr) && api->world_get_all(0, nullptr, 0) == SHVI_E_NOT_READY);
     p->ready = Readiness::Unknown;
     OnTick();
     EXPECT(p->counter == 1);
+    guest_test::Frame(1,1,1);
     p->completed = true;
     p->ready = Readiness::Ready;
     OnTick();
     EXPECT(p->counter == 2);
+    guest_test::Frame(2,2,1);
+    guest_test::Frame(2,2,1);
     p->state = GameMode::Online;
     OnTick();
     EXPECT(api->is_blocked() && p->counter == 2);
+    guest_test::Frame(2,2,1);
+    guest_test::Stop(guest);
     p->state = GameMode::Offline;
     for (int i = 0; i < 60; ++i) OnTick();
     EXPECT(p->counter == 2 && api->world_get_all(1, nullptr, 0) == SHVI_E_BLOCKED);

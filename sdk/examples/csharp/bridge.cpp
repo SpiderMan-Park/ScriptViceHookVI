@@ -1,6 +1,6 @@
 // Optional Windows x64 ASI. The SDK host and Lua sample do not require .NET.
 #include <windows.h>
-#include <shvi/shvi.h>
+#include "../lua/tick_host.h"
 #include <nethost.h>
 #include <hostfxr.h>
 #include <coreclr_delegates.h>
@@ -9,10 +9,21 @@
 #include <string>
 
 namespace {
-using Dispatch = int(CORECLR_DELEGATE_CALLTYPE*)(int, uint64_t, uint32_t, char*, int);
+// Private ABI between this ASI and Entry.cs. The versioned dispatch name
+// prevents a stale companion DLL from mistaking this frame for the old buffer.
+struct Frame {
+    uint32_t size, version;
+    int (*count)(unsigned);
+    int (*notify)(const char*, int, int);
+    int (*log)(const char*, int);
+    int (*blocked)();
+};
+static_assert(sizeof(Frame) == 40);
+using Dispatch = int(CORECLR_DELEGATE_CALLTYPE*)(int, uint64_t, uint32_t, const Frame*);
 enum Event { Start, Tick, Stop };
 struct State {
     const shvi_api* host{};
+    bridge::TickHost tickHost{};
     Dispatch dispatch{};
     uint64_t ticks{};
     bool started{};
@@ -89,26 +100,35 @@ Dispatch bind() {
     FreeLibrary(resident); // Balance the reference. The pin lasts for the process.
     void* proc{};
     const auto load = reinterpret_cast<load_assembly_and_get_function_pointer_fn>(loader);
-    if (load(assembly.c_str(), L"Sample.Entry, CSharpBridge.Managed", L"Dispatch",
+    if (load(assembly.c_str(), L"Sample.Entry, CSharpBridge.Managed", L"DispatchV2",
              UNMANAGEDCALLERSONLY_METHOD, nullptr, &proc) != 0 || !proc) {
-        state.host->log("CSharpBridge: unable to resolve Sample.Entry.Dispatch");
+        state.host->log("CSharpBridge: unable to resolve Sample.Entry.DispatchV2");
         return nullptr;
     }
     return reinterpret_cast<Dispatch>(proc);
 }
 
-// No native pointer survives a call into managed code. Only ticks can return text.
+// The frame and any text it references are borrowed for a synchronous call.
 bool send(Event event) {
-    char output[1025]{};
+    const Frame frame{
+        sizeof(Frame), 2,
+        [](unsigned kind) { return state.tickHost.count(kind); },
+        [](const char* text, int bytes, int ms) {
+            return state.tickHost.notify(text, bytes, ms) ? 1 : 0;
+        },
+        [](const char* text, int bytes) {
+            if (!bridge::validText(text, bytes, bridge::maxLog)) return 0;
+            char message[bridge::maxLog + 1]{};
+            std::memcpy(message, text, bytes);
+            state.host->log(message);
+            return 1;
+        },
+        [] { return state.host->is_blocked(); }
+    };
     const uint32_t build = event == Tick ? state.host->game_build() : 0;
-    const int n = state.dispatch(event, state.ticks, build, output, sizeof(output) - 1);
-    if (n < 0 || n >= static_cast<int>(sizeof(output))) {
-        state.host->log("CSharpBridge: managed callback failed");
+    if (state.dispatch(event, state.ticks, build, &frame) != 0) {
+        state.host->log("CSharpBridge: managed dispatch failed");
         return false;
-    }
-    if (n) {
-        output[n] = '\0';
-        state.host->log(output);
     }
     return true;
 }
@@ -116,6 +136,7 @@ bool send(Event event) {
 void tick(void*) {
     if (!state.enabled || state.host->is_blocked()) return;
     ++state.ticks;
+    state.tickHost.begin();
     if (!send(Tick)) state.enabled = false;
 }
 
@@ -137,6 +158,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     state.host = api;
     int result = SHVI_E_FAILED;
     try {
+        state.tickHost.bind(api);
         state.dispatch = bind();
         if (state.dispatch && send(Start)) {
             state.started = state.enabled = true;

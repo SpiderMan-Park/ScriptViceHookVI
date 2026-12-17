@@ -9,7 +9,7 @@ from pack_sources import FIXED_TIME, ROOT
 from verify_package import verify
 
 
-def sdk_files(folder: Path) -> dict[str, Path]:
+def sdk_files(folder: Path, bridges: bool = False) -> dict[str, Path]:
     manifest = ROOT / "tools/sdk_files.txt"
     names = manifest.read_text(encoding="utf-8").splitlines()
     if names != sorted(set(names)):
@@ -22,10 +22,20 @@ def sdk_files(folder: Path) -> dict[str, Path]:
     names.extend(["LICENSE", "NOTICE.txt", "data/LICENSE", "data/vi.json",
                   "third_party/vise/LICENSE", "third_party/vise/include/vise.h"])
     names.extend(f"docs/{doc}.md" for doc in (
-        "PLUGINS", "SERVICES", "RESOURCES", "MANIFESTS", "SCRIPTING", "CHECKER"))
+        "PLUGINS", "SERVICES", "RESOURCES", "MANIFESTS", "SCRIPTING", "CHECKER", "PACKS", "DUET",
+        "SURVEY", "MOUNT", "VISE", "THIRD_PARTY_TESTS"))
     result = {name: ROOT / name for name in names}
+    result["tests/public_plugin.cpp"] = ROOT / "tests/public_plugin.cpp"
     result["README.md"] = ROOT / "docs/SDK.md"
     result["lib/x64/ScriptHookVI.lib"] = folder / "ScriptHookVI.lib"
+    if bridges:
+        for kind, names in {
+            "lua": ("LuaBridge.asi", "LuaBridge.lua", "Lua-LICENSE.txt"),
+            "csharp": ("CSharpBridge.asi", "CSharpBridge.Managed.dll",
+                       "CSharpBridge.Managed.runtimeconfig.json"),
+        }.items():
+            for name in names:
+                result[f"bridges/{kind}/{name}"] = folder / kind / name
     return result
 
 
@@ -37,7 +47,11 @@ def write_bundle(path: Path, files: dict[str, Path]) -> None:
             if not source.is_file() or source.resolve() != source:
                 raise ValueError(f"Unexpected input {source}")
             data = source.read_bytes()
-            if name not in {"ScriptHookVI.dll", "lib/x64/ScriptHookVI.lib"}:
+            if name in {"bridges/lua/LuaBridge.asi", "bridges/csharp/CSharpBridge.asi",
+                        "bridges/csharp/CSharpBridge.Managed.dll"}:
+                if not data.startswith(b"MZ"):
+                    raise ValueError(f"Invalid bridge image in {name}")
+            elif name not in {"ScriptHookVI.dll", "lib/x64/ScriptHookVI.lib"}:
                 data.decode("utf-8")
                 if b"\0" in data:
                     raise ValueError(f"Binary data in {name}")
@@ -58,11 +72,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=ROOT / "build/release")
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
+    parser.add_argument("--bridges", action="store_true",
+                        help="include the tested Release bridge files from BUILD/lua and BUILD/csharp")
     args = parser.parse_args()
     folder = args.build.resolve(strict=True)
     dll = folder / "ScriptHookVI.dll"
     verify(dll)
-    sdk = sdk_files(folder)
+    sdk = sdk_files(folder, args.bridges)
     dest = args.out.resolve()
     dest.mkdir(parents=True, exist_ok=True)
     write_bundle(dest / "ScriptViceHookVI-Runtime.zip", {"ScriptHookVI.dll": dll})

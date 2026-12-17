@@ -6,12 +6,45 @@ ASI as a library, executes plugin code, edits a manifest or launches a game.
 Run these examples from the package root containing `sdk/` and `data/`.
 
 ```powershell
-python -B sdk/tools/check.py inspect C:\Games\Larp\mods\ScriptHookVI\plugins
+python -B sdk/tools/check.py inspect C:\Games\Larp\mods\ScriptHookVI\plugins --larp C:\Games\Larp
+python -B sdk/tools/check.py inspect .\One.asi --title "C:\Games\Title\game_scarlett_master.exe" --json
 python -B sdk/tools/check.py inspect .\One.asi .\Two.asi --json
 python -B sdk/tools/check.py native GET_GAME_TIMER
 python -B sdk/tools/check.py native 0x582C0998B0981713 --json
 python -B sdk/tools/check.py native VEHICLE --limit 5 --db data/vi.json
 ```
+
+## Select a title for static inspection
+
+Use one of these options with `inspect`. The positional arguments still specify
+the plugin files or folders to check.
+
+| Option | Source of the build number |
+| --- | --- |
+| `--larp <root>` | Read `<root>/game-dir.txt` and inspect the header of `game_scarlett_master.exe` in the configured directory. |
+| `--title <file.exe>` | Inspect the header of the supplied local title executable directly. |
+| `--build <number>` | Test manifest selection for an explicit numeric key, including synthetic test keys. No title check runs. |
+| No option | Use the default key `1794606036` without reading a title. |
+
+The automatic modes require exactly one known match for the PE machine,
+build timestamp and image size before inspecting any ASIs. The current
+profile covers Scarlett 1.0.2.1. The checker uses the matching build to
+evaluate `gameBuild` and `gameBuilds` in plugin manifests. This is a header
+check only. It cannot verify code identity, bind game functions or add
+support for a different title version.
+
+Keep the installation stable during inspection. `game-dir.txt` must contain
+one absolute local directory in UTF-8, with an optional BOM and final
+newline. The automatic modes reject parent traversal, device names,
+network drives, symbolic links and reparse points along the title and
+configuration paths. They also reject hard-linked configuration files.
+The title EXE may be a regular hard link, as in a prepared DUET view.
+
+With either automatic mode, JSON includes a `title` object with `scope`
+set to `header only`. An unknown or ambiguous profile returns exit code 1,
+`title.matched` set to `false`, an `error` and an empty `results` array.
+An unsafe path, unreadable configuration or malformed header returns
+exit code 2. Neither case falls back to the default key.
 
 ## Interpret the inspection
 
@@ -30,7 +63,7 @@ The checker flags GTA V imports from `ScriptHookV.dll`, unknown direct imports,
 wrong architecture, invalid PE structures, unsupported entries, malformed or
 disabled manifests, and duplicate case-insensitive plugin IDs. Without an
 explicit ID it uses the file stem. Manifest compatibility targets ABI 1.18 and
-build 1794606036. Capabilities, cross-plugin dependencies and conflicts still
+the selected build number. Capabilities, cross-plugin dependencies and conflicts still
 require host evaluation.
 
 Static inspection cannot establish safety, actual registration, dependency
@@ -55,3 +88,15 @@ denied. The tool omits addresses and provides no invocation facility.
 Exit code 0 means all inspected files are candidates or the query matched.
 Code 1 means at least one rejection or no matches. Code 2 means an invalid
 command, query or database. Valid commands support `--json` for output.
+
+## Profiles and package inspection
+
+```powershell
+python -B sdk/tools/check.py profile "C:\Games\Title\game_scarlett_master.exe" --json
+python -B sdk/tools/check.py inspect build/native --build 1794606036
+python -B sdk/tools/survey.py ModA.zip ModB.asi --json
+```
+
+The standalone `profile` command prints the same header comparison without
+inspecting any plugins. See the [release sample survey](SURVEY.md) for
+limits on archive inspection.

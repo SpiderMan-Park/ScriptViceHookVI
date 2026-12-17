@@ -1,6 +1,6 @@
 // Optional Windows x64 ASI. The main hook has no Lua dependency.
 #include <windows.h>
-#include <shvi/shvi.h>
+#include "tick_host.h"
 
 extern "C" {
 #include "lua.h"
@@ -10,17 +10,31 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <algorithm>
+#include <cstdio>
+#include <vector>
 #include <string>
 
 namespace {
 constexpr size_t kMaxHeap = 4 * 1024 * 1024;
 constexpr size_t kMaxSource = 64 * 1024;
 constexpr int kInstructionLimit = 50000;
-struct State {
-    const shvi_api* host{};
+namespace fs = std::filesystem;
+struct Script {
     lua_State* vm{};
     size_t used{};
+    std::string name;
+    uint64_t due{1};
+    bool enabled{};
+    bool notified{};
+};
+struct State {
+    const shvi_api* host{};
+    bridge::TickHost tickHost{};
+    // Allocator data points inside these records. Keep addresses stable.
+    std::array<Script, bridge::maxScripts> scripts{};
+    size_t count{};
+    Script* active{};
     uint64_t ticks{};
     bool enabled{};
 } state;
@@ -40,6 +54,36 @@ void* allocate(void* data, void* block, size_t previous, size_t next) {
     return result;
 }
 
+int count_pool(lua_State* vm) {
+    if (!state.active) return luaL_error(vm, "count requires a tick");
+    static const char* const kinds[] = {"ped", "vehicle", "object", nullptr};
+    const int kind = luaL_checkoption(vm, 1, nullptr, kinds);
+    const int count = state.tickHost.count(kind);
+    if (count < 0) lua_pushnil(vm);
+    else lua_pushinteger(vm, count);
+    return 1;
+}
+
+int notify(lua_State* vm) {
+    if (!state.active) return luaL_error(vm, "notify requires a tick");
+    size_t length{};
+    const char* text = luaL_checklstring(vm, 1, &length);
+    const auto ms = luaL_optinteger(vm, 2, 2000);
+    const bool sent = !state.active->notified && ms > 0 && ms <= bridge::maxDuration &&
+                      state.tickHost.notify(text, length, static_cast<int>(ms));
+    if (sent) state.active->notified = true;
+    lua_pushboolean(vm, sent);
+    return 1;
+}
+
+int after_ticks(lua_State* vm) {
+    if (!state.active) return luaL_error(vm, "after_ticks requires a tick");
+    auto delay = luaL_checkinteger(vm, 1);
+    if (delay < 1 || delay > bridge::maxDelay) return luaL_error(vm, "delay out of range");
+    state.active->due = state.ticks + static_cast<uint64_t>(delay);
+    return 0;
+}
+
 int libraries(lua_State* vm) {
     const luaL_Reg libs[] = {{LUA_GNAME, luaopen_base}, {LUA_STRLIBNAME, luaopen_string},
                              {LUA_TABLIBNAME, luaopen_table}, {LUA_MATHLIBNAME, luaopen_math},
@@ -55,6 +99,10 @@ int libraries(lua_State* vm) {
         lua_pushnil(vm);
         lua_setglobal(vm, name);
     }
+    const luaL_Reg api[] = {{"count", count_pool}, {"notify", notify},
+                            {"after_ticks", after_ticks}, {nullptr, nullptr}};
+    luaL_newlib(vm, api);
+    lua_setglobal(vm, "shvi");
     return 0;
 }
 
@@ -69,7 +117,7 @@ int call(lua_State* vm, int args) {
     return status;
 }
 
-std::string read_script() {
+fs::path plugin_directory() {
     HMODULE module{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -78,66 +126,148 @@ std::string read_script() {
     const DWORD n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
     if (!n || n >= path.size()) return {};
     path.resize(n);
-    std::ifstream file(std::filesystem::path(path).parent_path() / L"LuaBridge.lua",
-                       std::ios::binary | std::ios::ate);
-    const std::streamoff len = file.tellg();
-    if (len <= 0 || len > static_cast<std::streamoff>(kMaxSource)) return {};
-    std::string source(static_cast<size_t>(len), '\0');
-    if (!file.seekg(0).read(source.data(), len)) return {};
+    return fs::path(path).parent_path();
+}
+
+struct File {
+    HANDLE value;
+    ~File() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+};
+
+std::string read_script(const fs::path& path) {
+    File file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                          OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (file.value == INVALID_HANDLE_VALUE || GetFileType(file.value) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandle(file.value, &info) || info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        info.nFileSizeHigh || !info.nFileSizeLow || info.nFileSizeLow > kMaxSource) return {};
+    std::string source(info.nFileSizeLow, '\0');
+    DWORD read{};
+    if (!ReadFile(file.value, source.data(), info.nFileSizeLow, &read, nullptr) ||
+        read != info.nFileSizeLow) return {};
     return source;
 }
 
-void report(const char* fallback) {
-    auto* vm = state.vm;
-    size_t bytes{};
-    const char* text = lua_type(vm, -1) == LUA_TSTRING ? lua_tolstring(vm, -1, &bytes) : nullptr;
-    state.host->log(text && bytes && bytes <= 1024 && !std::memchr(text, 0, bytes) ? text : fallback);
+void diagnostic(const Script& script, const char* text) {
+    char record[1500]{};
+    std::snprintf(record, sizeof(record), "LuaBridge [%s]: %s", script.name.c_str(), text);
+    state.host->log(record);
 }
 
-bool initialize() {
-    const auto source = read_script();
+void report(Script& script, const char* fallback, bool error) {
+    size_t bytes{};
+    auto* vm = script.vm;
+    const char* text = lua_type(vm, -1) == LUA_TSTRING ? lua_tolstring(vm, -1, &bytes) : nullptr;
+    if (!bridge::validText(text, bytes, bridge::maxLog)) {
+        diagnostic(script, fallback);
+        script.enabled = false;
+    } else if (error) diagnostic(script, text);
+    else state.host->log(text);
+}
+
+bool initialize_script(Script& script, const fs::path& path) {
+    const auto name = path.filename().u8string();
+    script.name.assign(reinterpret_cast<const char*>(name.data()), name.size());
+    const auto source = read_script(path);
     if (source.empty()) {
-        state.host->log("LuaBridge: LuaBridge.lua missing, empty or larger than 64 KiB");
+        diagnostic(script, "unavailable, linked, empty or larger than 64 KiB");
         return false;
     }
-    lua_State* vm = state.vm = lua_newstate(allocate, &state.used);
+    lua_State* vm = script.vm = lua_newstate(allocate, &script.used);
     if (!vm) {
-        state.host->log("LuaBridge: could not create Lua state");
+        diagnostic(script, "could not create Lua state");
         return false;
     }
     lua_pushcfunction(vm, libraries);
     if (lua_pcall(vm, 0, 0, 0) != LUA_OK ||
-        luaL_loadbufferx(vm, source.data(), source.size(), "@LuaBridge.lua", "t") != LUA_OK ||
+        luaL_loadbufferx(vm, source.data(), source.size(), script.name.c_str(), "t") != LUA_OK ||
         call(vm, 0) != LUA_OK) {
-        report("LuaBridge: script initialization failed");
+        report(script, "script initialization failed", true);
         return false;
     }
-    // Keep the returned function at stack index 1 for this state's lifetime.
     if (!lua_isfunction(vm, 1)) {
-        state.host->log("LuaBridge: the chunk must return a tick function");
+        diagnostic(script, "the chunk must return a tick function");
         return false;
     }
     return true;
 }
 
+bool initialize() {
+    const auto base = plugin_directory();
+    if (base.empty()) return false;
+    const auto primary = base / L"LuaBridge.lua";
+    std::vector<fs::path> paths;
+    if (GetFileAttributesW(primary.c_str()) != INVALID_FILE_ATTRIBUTES) paths.push_back(primary);
+    const auto extras = base / L"LuaScripts";
+    const auto flags = GetFileAttributesW(extras.c_str());
+    if (flags != INVALID_FILE_ATTRIBUTES) {
+        if (!(flags & FILE_ATTRIBUTE_DIRECTORY) || flags & FILE_ATTRIBUTE_REPARSE_POINT) {
+            state.host->log("LuaBridge: skipping invalid or linked LuaScripts directory");
+        } else {
+            const auto firstExtra = paths.size();
+            for (const auto& item : fs::directory_iterator(extras)) {
+                if (_wcsicmp(item.path().extension().c_str(), L".lua") != 0) continue;
+                if (paths.size() >= bridge::maxScripts) {
+                    state.host->log("LuaBridge: more than 16 scripts, refusing an ambiguous subset");
+                    return false;
+                }
+                paths.push_back(item.path());
+            }
+            std::sort(paths.begin() + firstExtra, paths.end());
+        }
+    }
+
+    state.tickHost.bind(state.host);
+    size_t loaded{};
+    for (const auto& path : paths) {
+        auto& script = state.scripts[state.count++];
+        try {
+            script.enabled = initialize_script(script, path);
+        } catch (...) {
+            diagnostic(script, "could not initialize this file");
+        }
+        if (script.enabled) ++loaded;
+        else if (script.vm) {
+            lua_close(script.vm);
+            script.vm = nullptr;
+        }
+    }
+    if (!loaded) state.host->log("LuaBridge: no runnable LuaBridge.lua or LuaScripts/*.lua");
+    return loaded != 0;
+}
+
 void tick(void*) {
     if (!state.enabled || state.host->is_blocked()) return;
-    auto* vm = state.vm;
-    lua_pushvalue(vm, 1);
-    lua_pushinteger(vm, static_cast<lua_Integer>(++state.ticks));
-    lua_pushinteger(vm, state.host->game_build());
-    if (call(vm, 2) != LUA_OK) {
-        state.enabled = false;
-        report("LuaBridge: tick error");
-    } else if (!lua_isnil(vm, -1)) {
-        report("LuaBridge: return nil or a nonempty log string of at most 1024 bytes");
+    ++state.ticks;
+    state.tickHost.begin();
+    const auto build = state.host->game_build();
+    for (size_t i = 0; i < state.count; ++i) {
+        auto& script = state.scripts[i];
+        if (!script.enabled || state.ticks < script.due) continue;
+        if (state.host->is_blocked()) return;
+        auto* vm = script.vm;
+        lua_pushvalue(vm, 1);
+        lua_pushinteger(vm, static_cast<lua_Integer>(state.ticks));
+        lua_pushinteger(vm, build);
+        script.notified = false;
+        state.active = &script;
+        const int status = call(vm, 2);
+        state.active = nullptr;
+        if (status != LUA_OK) {
+            script.enabled = false;
+            report(script, "tick error", true);
+        } else if (!lua_isnil(vm, -1)) {
+            report(script, "return nil or a UTF-8 log string of 1 to 1024 bytes", false);
+        }
+        lua_pop(vm, 1);
     }
-    lua_pop(vm, 1);
 }
 
 void reset() {
     state.enabled = false;
-    if (state.vm) lua_close(state.vm);
+    for (auto& script : state.scripts)
+        if (script.vm) lua_close(script.vm);
     state = {};
 }
 } // namespace

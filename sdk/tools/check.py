@@ -1,6 +1,7 @@
 """Read-only ScriptViceHookVI ASI inspection and native metadata lookup (Python 3.10+)."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -19,10 +20,14 @@ shviLanguage getNativeCount shviLog logLine shviMark getPluginCount shviRejected
 getPluginInfo shviModsDir shviModFolder shviGetStatus gameInView shviKeyDown blockGameInput
 showNotification createTexture drawImage drawRect drawText getTextWidth worldGetAllPeds
 worldGetAllVehicles worldGetAllObjects shviEntityPtr shviStaticSlot shviStaticPtr getGlobalPtr
-getGameBase spawnPed shvi_get_api
+getGameBase spawnPed shvi_get_api shvi_query_service
 """.split())
 ENTRY = {"shvi_plugin_load", "shvi_plugin_unload", "vise_plugin_init"}
 ARCH = {0x8664: "x64", 0x14C: "x86", 0xAA64: "ARM64", 0xA641: "ARM64EC"}
+BUILD = 1794606036
+PROFILE = (0x8664, BUILD, 184995840)
+PROFILES = (("scarlett-1.0.2.1", PROFILE),)
+TITLE_IMAGE = "game_scarlett_master.exe"
 
 
 def require(ok, message):
@@ -62,8 +67,10 @@ def object_file(path, limit):
     return obj
 
 
-def inspect_pe(data, out):
+def inspect_pe(data, out, entry_names=None):
     """Read only named entry exports and standard import tables. Never map an image."""
+    selection = ENTRY if entry_names is None else entry_names
+
     def unpack(fmt, pos):
         require(0 <= pos <= len(data) - struct.calcsize("<" + fmt), "truncated PE structure")
         return struct.unpack_from("<" + fmt, data, pos)
@@ -132,7 +139,7 @@ def inspect_pe(data, out):
                 name = string(unpack("I", npos + i * 4)[0])
                 ordinal, = unpack("H", opos + i * 2)
                 require(ordinal < nfun, "bad export ordinal")
-                if name in ENTRY:
+                if name in selection:
                     rva, = unpack("I", fpos + ordinal * 4)
                     require(not base <= rva < base + length, "forwarded plugin entry is unverified")
                     locate(rva, executable=True)
@@ -164,6 +171,8 @@ def inspect_pe(data, out):
             raise ValueError("unterminated or oversized import directory")
     out.update(exports=sorted(exports), direct_imports=sorted(imported),
                hook_libraries=sorted(k for k in libraries if k.startswith(("scripthook", "vise"))))
+    if entry_names is not None:
+        return
     if directory(13, 32)[0]:
         out["notes"].append("delay imports were not evaluated")
     require("scripthookv.dll" not in libraries, "imports ScriptHookV.dll for GTA V")
@@ -201,7 +210,7 @@ def version(value, count):
     return tuple(map(int, parts))
 
 
-def manifest(path, out):
+def manifest(path, out, build=BUILD):
     sidecar = path.with_suffix(".shvi.json")
     try:
         obj = object_file(sidecar, 65536)
@@ -209,7 +218,12 @@ def manifest(path, out):
         return
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"invalid manifest: {exc}") from exc
-    fields = {"id", "version", "api", "minAbi", "gameBuild", "enabled",
+    apply_manifest(obj, out, build)
+
+
+def apply_manifest(obj, out, build=BUILD):
+    require(isinstance(obj, dict), "expected a manifest object")
+    fields = {"id", "version", "api", "minAbi", "gameBuild", "gameBuilds", "enabled",
               "capabilities", "dependencies", "conflicts"}
     require(obj.keys() <= fields, "unknown manifest field")
     mode = obj.get("api", "auto")
@@ -240,15 +254,19 @@ def manifest(path, out):
     if "minAbi" in obj:
         major, minor = version(obj["minAbi"], 2)
         require(major == 1 and minor <= 18, "incompatible minAbi for SDK ABI 1.18")
-    if "gameBuild" in obj:
-        build = obj["gameBuild"]
-        require(type(build) is int and 0 < build < 2**32, "invalid gameBuild")
-        require(build == 1794606036, f"requires build {build}, expected 1794606036")
+    if "gameBuild" in obj or "gameBuilds" in obj:
+        require(not ("gameBuild" in obj and "gameBuilds" in obj), "choose gameBuild or gameBuilds")
+        keys = obj.get("gameBuilds", [obj.get("gameBuild")])
+        require(isinstance(keys, list) and 1 <= len(keys) <= 32 and
+                all(type(k) is int and 0 < k < 2**32 for k in keys) and len(set(keys)) == len(keys),
+                "invalid gameBuild or gameBuilds")
+        out["builds"] = keys
+        require(build in keys, f"no variant for game build {build}")
     require(type(obj.get("enabled", True)) is bool, "enabled must be a boolean")
     require(obj.get("enabled", True), "disabled by manifest")
 
 
-def inspect(paths):
+def inspect(paths, build=BUILD):
     """Inspect one plugin set. A directory contributes its immediate ASI files only."""
     results, ids = [], {}
     def check(path):
@@ -260,7 +278,7 @@ def inspect(paths):
         results.append(row)
         try:
             require(path.suffix.lower() == ".asi", "expected an .asi file")
-            manifest(path, row)
+            manifest(path, row, build)
             ids.setdefault(row["id"], []).append(row)
             inspect_pe(read(path, 128 * MIB), row)
         except (ValueError, OSError, RecursionError) as exc:
@@ -288,6 +306,96 @@ def inspect(paths):
                 row.update(status="rejected", reason=f"duplicate plugin ID: {key}" +
                            (f" ({previous})" if previous else ""))
     return results
+
+
+def local_title_file(path):
+    """Check the route to a title or config file before opening it."""
+    require(".." not in path.parts, "parent traversal refused")
+    if os.name == "nt":
+        require(not path.anchor or (path.is_absolute() and re.fullmatch(r"[A-Za-z]:", path.drive)),
+                "expected a local drive path")
+    path = path.absolute()
+    if os.name == "nt":
+        import ctypes
+        require(re.fullmatch(r"[A-Za-z]:", path.drive) and
+                ctypes.windll.kernel32.GetDriveTypeW(path.anchor) in (2, 3, 6),
+                "expected a local disk")
+    else:
+        require(path.anchor == "/", "network path refused")
+    for part in path.parts[1:]:
+        require(part[-1] not in " ." and not re.search(r'[\x00-\x1f\\:*?"<>|]', part)
+                and not re.fullmatch(r"con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]",
+                                     part.split(".")[0].rstrip(" "), re.I),
+                "unsafe title path component")
+    unsafe = stat.FILE_ATTRIBUTE_DEVICE | stat.FILE_ATTRIBUTE_OFFLINE
+    for parent in reversed(path.parents):
+        attrs = info(parent)
+        require(stat.S_ISDIR(attrs.st_mode) and not getattr(attrs, "st_file_attributes", 0) & unsafe,
+                "invalid title directory")
+    attrs = info(path)
+    require(stat.S_ISREG(attrs.st_mode) and not getattr(attrs, "st_file_attributes", 0) & unsafe,
+            "expected a regular local file")
+    return path
+
+
+def selected_title(title, larp):
+    if larp is not None:
+        config = local_title_file(larp / "game-dir.txt")
+        require(info(config).st_nlink == 1, "linked game-dir.txt refused")
+        raw = read(config, 65536).decode("utf-8-sig")
+        line = re.fullmatch(r"([^\r\n]+)(?:\r?\n)?", raw)
+        require(line, "expected one directory in game-dir.txt")
+        folder = Path(line[1])
+        require(folder.is_absolute(), "game-dir.txt must name an absolute local directory")
+        title = folder / TITLE_IMAGE
+    require(title.suffix.lower() == ".exe", "expected a title .exe")
+    return profile(local_title_file(title))
+
+
+def profile(path):
+    """Match the three compiled identity fields without loading a title."""
+    attrs = info(path)
+    require(stat.S_ISREG(attrs.st_mode), "expected a regular title file")
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        require(len(header) == 64 and header[:2] == b"MZ", "invalid DOS header")
+        offset, = struct.unpack_from("<I", header, 60)
+        require(64 <= offset <= min(4 * MIB, attrs.st_size - 88), "invalid PE header offset")
+        stream.seek(offset)
+        nt = stream.read(88)
+    require(len(nt) == 88 and nt[:4] == b"PE\0\0", "invalid NT header")
+    machine, sections, build = struct.unpack_from("<HHI", nt, 4)
+    optional, flags, magic = struct.unpack_from("<HHH", nt, 20)
+    size, headers = struct.unpack_from("<II", nt, 80)
+    require(1 <= sections <= 96 and magic == 0x20B and optional >= 112 and
+            flags & 2 and not flags & 0x2000 and size and
+            offset + 24 + optional + sections * 40 <= headers <= min(size, attrs.st_size),
+            "unexpected title header")
+    matches = [name for name, fields in PROFILES if fields == (machine, build, size)]
+    match = len(matches) == 1
+    return {"architecture": ARCH.get(machine, hex(machine)), "gameBuild": build,
+            "imageBytes": size, "profile": matches[0] if match else None,
+            "matched": match, "scope": "header only"}
+
+
+def print_profile(title):
+    print(f"{title['profile'] or 'unsupported'} | {title['architecture']} | "
+          f"build {title['gameBuild']} | {title['imageBytes']} bytes | header only")
+
+
+def inspection(args):
+    build = args.build
+    require(0 < build < 2**32, "invalid build key")
+    result = {"results": [], "rejected": 0}
+    if args.title is not None or args.larp is not None:
+        title = result["title"] = selected_title(args.title, args.larp)
+        if not title["matched"]:
+            result["error"] = "Unknown or ambiguous title profile. No plugins inspected."
+            return result, 1
+        build = title["gameBuild"]
+    rows = inspect(args.paths, build)
+    result.update(results=rows, rejected=sum(r["status"] == "rejected" for r in rows))
+    return result, int(result["rejected"] > 0)
 
 
 def native(path, query, limit):
@@ -329,18 +437,25 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     scan = commands.add_parser("inspect", help="inspect ASI files and immediate directory contents")
     scan.add_argument("paths", type=Path, nargs="+")
+    source = scan.add_mutually_exclusive_group()
+    source.add_argument("--build", type=int, default=BUILD, help="check plugin selection for a host key")
+    source.add_argument("--title", type=Path, help="select a known build from a local title EXE header")
+    source.add_argument("--larp", type=Path, help="read game-dir.txt in a local Larp root to identify the title")
+    identity = commands.add_parser("profile", help="match title header metadata without running the file")
+    identity.add_argument("file", type=Path)
     lookup = commands.add_parser("native", help="search a name fragment or exact 0x ID")
     lookup.add_argument("query")
     lookup.add_argument("--db", type=Path, default=DATABASE)
     lookup.add_argument("--limit", type=int, default=20)
-    for command in (scan, lookup):
+    for command in (scan, lookup, identity):
         command.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     args = parser.parse_args(argv)
     try:
         if args.command == "inspect":
-            rows = inspect(args.paths)
-            result = {"results": rows, "rejected": sum(r["status"] == "rejected" for r in rows)}
-            code = int(result["rejected"] > 0)
+            result, code = inspection(args)
+        elif args.command == "profile":
+            result = profile(args.file)
+            code = int(not result["matched"])
         else:
             result = native(args.db, args.query, args.limit)
             code = int(result["total"] == 0)
@@ -350,7 +465,14 @@ def main(argv=None):
         return 2
     if args.json:
         print(json.dumps(result, indent=2))
+    elif args.command == "profile":
+        print_profile(result)
     elif args.command == "inspect":
+        if "title" in result:
+            print_profile(result["title"])
+            if "error" in result:
+                print(result["error"])
+                return code
         for row in result["results"]:
             detail = row.get("reason", row.get("interface", "unknown"))
             print(f"{row['status']} | {row['path']} | {row.get('architecture', '?')} | {detail}")

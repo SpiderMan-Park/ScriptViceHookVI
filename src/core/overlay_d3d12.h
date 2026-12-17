@@ -25,6 +25,7 @@
 // GTA's usual menu scale 0.35 at ~15 px on 720p, ~23 px on 1080p.
 #pragma once
 #include "engine/draw.h"
+#include <shvi/vise_draw.h>
 
 #include <cstdint>
 #include <string>
@@ -65,6 +66,11 @@ using PresentFn = void (*)(const PresentContext&, void* user);
 // SHVI_OK, or SHVI_E_INVALID_ARG (null fn, duplicate, or not registered).
 int RegisterPresent(PresentFn fn, void* user);
 int UnregisterPresent(PresentFn fn, void* user);
+
+// Invoked inside the ImGui frame before it is rendered to the swap chain.
+// Unregistration drains frames on other threads. A callback may remove itself.
+int RegisterHud(shvi_vise_hud_fn fn, void* user);
+int UnregisterHud(shvi_vise_hud_fn fn, void* user);
 
 // Draws a fixed rect top-left on every present, independent of the list.
 void SetTestPattern(bool on);

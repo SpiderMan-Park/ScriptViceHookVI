@@ -29,24 +29,35 @@ target_link_libraries(CSharpBridge PRIVATE "${native}/libnethost.lib")
 # intermediate files, caches and outputs stay under the out-of-source build.
 set(feed "${CMAKE_CURRENT_BINARY_DIR}/empty-feed")
 file(MAKE_DIRECTORY "${feed}")
-add_custom_target(csharp_sidecars ALL
-  COMMAND ${CMAKE_COMMAND} -E env
-    "DOTNET_CLI_HOME=${CMAKE_CURRENT_BINARY_DIR}/dotnet"
-    "NUGET_PACKAGES=${CMAKE_CURRENT_BINARY_DIR}/packages"
-    DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_GENERATE_ASPNET_CERTIFICATE=false
-    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1
-    "${DOTNET}" build "${CMAKE_CURRENT_SOURCE_DIR}/CSharpBridge.Managed.csproj"
-    --configuration Release --disable-build-servers --source "${feed}"
-    "-p:BaseIntermediateOutputPath=${CMAKE_CURRENT_BINARY_DIR}/obj/"
-    "-p:UseSharedCompilation=false" --output "$<TARGET_FILE_DIR:CSharpBridge>"
-  DEPENDS CSharpBridge VERBATIM)
+function(add_managed_build target output obj checks)
+  add_custom_target(${target} ALL
+    COMMAND ${CMAKE_COMMAND} -E env
+      "DOTNET_CLI_HOME=${CMAKE_CURRENT_BINARY_DIR}/dotnet"
+      "NUGET_PACKAGES=${CMAKE_CURRENT_BINARY_DIR}/packages"
+      DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_GENERATE_ASPNET_CERTIFICATE=false
+      DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1
+      "${DOTNET}" build "${CMAKE_CURRENT_SOURCE_DIR}/CSharpBridge.Managed.csproj"
+      --configuration Release --disable-build-servers --source "${feed}"
+      "-p:BaseIntermediateOutputPath=${CMAKE_CURRENT_BINARY_DIR}/${obj}/"
+      "-p:UseSharedCompilation=false" "-p:BridgeChecks=${checks}" --output "${output}"
+    DEPENDS CSharpBridge VERBATIM)
+endfunction()
+add_managed_build(csharp_sidecars "$<TARGET_FILE_DIR:CSharpBridge>" obj false)
 
 include(CTest)
 if(BUILD_TESTING)
   add_executable(test_csharp ../lua/offline.cpp)
   target_include_directories(test_csharp PRIVATE ../../include)
   target_compile_definitions(test_csharp PRIVATE TEST_MANAGED)
-  add_dependencies(test_csharp csharp_sidecars)
+  # Compile fault-injection scripts into a separate assembly for a fresh test process.
+  set(check_dir "$<TARGET_FILE_DIR:CSharpBridge>/checks")
+  add_managed_build(csharp_checks "${check_dir}" testobj true)
+  add_dependencies(csharp_checks csharp_sidecars)
+  add_custom_command(TARGET csharp_checks POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:CSharpBridge>" "${check_dir}/"
+    VERBATIM)
+  add_dependencies(test_csharp csharp_checks)
   add_test(NAME csharp_lifecycle COMMAND test_csharp "$<TARGET_FILE:CSharpBridge>")
-  set_tests_properties(csharp_lifecycle PROPERTIES TIMEOUT 30)
+  add_test(NAME csharp_scripts COMMAND test_csharp "${check_dir}/CSharpBridge.asi" --features)
+  set_tests_properties(csharp_lifecycle csharp_scripts PROPERTIES TIMEOUT 30)
 endif()

@@ -4,9 +4,9 @@
 
 在 Windows x64 上用 Larp 玩 GTA VI 离线剧情时，ScriptViceHookVI 可以加载 ASI 模组。运行库只有一个 DLL，想用什么模组就另外安装什么模组。
 
-[**下载玩家运行库**](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-Runtime.zip) · [下载开发者 SDK](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-SDK.zip) · [2.0.0-rc.1 发布说明和校验值](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.1)
+[**下载已发布的 RC1 玩家包**](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-Runtime.zip) · [下载 RC1 开发者 SDK](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-SDK.zip) · [2.0.0-rc.1 发布说明和校验值](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.1)
 
-**当前为预发行版。** 已实测 Larp 1.3.0 和 Scarlett 1.0.2.1（构建号 `1794606036`）。其他游戏版本尚无经过验证的适配。GTA V 的 ASI 无法直接使用。插件会在 Larp 进程内执行原生代码，请只安装可信来源的模组。
+**当前源码为 2.0.0-rc.3 开发版。** RC3 已通过离线测试。此前 RC1 的游戏实测环境为 Larp 1.3.0 和 Scarlett 1.0.2.1（构建号 `1794606036`）。其他游戏版本尚无经过验证的适配。GTA V 的 ASI 无法直接使用。插件会在 Larp 进程内执行原生代码，请只安装可信来源的模组。
 
 ## 安装与升级
 
@@ -44,7 +44,11 @@ Larp/
 | 使用 SHVI 1.18 C 接口、原生函数、实体查询、输入和绘制 | [插件指南](docs/PLUGINS.md) · [C++ 示例](sdk/examples/native) |
 | 查询宿主能力、排查加载失败、协调快捷键占用 | [可选服务](docs/SERVICES.md) |
 | 让多个插件按名称读取共享文件 | [只读数据包](docs/RESOURCES.md) |
-| 构建能接收回调和输出日志的 Lua 或 C# 桥接插件 | [脚本示例](docs/SCRIPTING.md) |
+| 通过 DLL 直接读取校验过的人物、车辆和地图文件 | [只读挂载服务](docs/MOUNT.md) |
+| 使用 VISE 插件事件、协程、HUD 绘制和按键回调 | [VISE 1.4 支持范围](docs/VISE.md) · [样例测试](docs/THIRD_PARTY_TESTS.md) |
+| 使用 Lua 和 C# 多脚本、延迟回调、实体计数和通知 | [脚本示例](docs/SCRIPTING.md) |
+| 检查 DUET 安装、导入角色数据、准备独立资源目录 | [DUET 预检](docs/DUET.md) · [资源工具](docs/PACKS.md) |
+| 检查模组压缩包，查看 32 个 ASI 的静态检查结果 | [兼容性记录](docs/SURVEY.md) |
 | 离线检查 ASI 或查找原生函数 | [检查工具](docs/CHECKER.md) |
 
 2.0 保留了 SHVI 1.18 的函数表，新服务独立管理版本。VISE 客座插件需要显式启用，目前只支持部分接口。数据包供插件读取，无法直接替换游戏资源，也不提供 VISE-VFS。具体测试组合见[验证记录与已知限制](docs/VALIDATION.md)。
@@ -63,6 +67,8 @@ cmake --preset test
 cmake --build --preset test
 ctest --preset test
 ```
+
+要在 SDK 中加入编译好的桥接插件，请按[脚本构建说明](docs/SCRIPTING.md)分别构建到 `build/release/lua` 和 `build/release/csharp`。测试通过后运行 `python -B tools/package_release.py --bridges`。省略这个参数时，SDK 只包含示例源码。
 
 DLL 位于 `build/release`。打包工具会核对内嵌源码、许可证和原生函数数据库，再将两个 ZIP 写入 `dist/`。模块分工与构建输入见[架构说明](docs/ARCHITECTURE.md)。
 
