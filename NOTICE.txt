@@ -1,6 +1,5 @@
 ScriptHookVI 0.8.1.2 | December 17, 2026
-ScriptViceHookVI is an independent project for offline use with Larp, provided without warranty.
-SpiderMan-Park is the sole author, owner and maintainer of the ScriptViceHookVI project.
+ScriptViceHookVI for Larp. Offline use only. Provided without warranty.
 https://github.com/SpiderMan-Park/ScriptViceHookVI
 
 ScriptHook VI code included in the runtime

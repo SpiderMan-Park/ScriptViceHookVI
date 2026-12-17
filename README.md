@@ -2,9 +2,7 @@
 
 **English** · [Simplified Chinese](README.zh-CN.md)
 
-**Sole project author** · [SpiderMan-Park](https://github.com/SpiderMan-Park)
-
-A Windows x64 runtime for GTA VI story-mode plugins under Larp. Build one file, **`ScriptHookVI.dll`**, to run compatible ASI scripts, call game natives, read world entities and draw through Direct3D 12.
+**ScriptViceHookVI** loads ASI plugins for GTA VI story mode under Larp on Windows x64. Plugins use `ScriptHookVI.dll` to run scripts, call game natives, query entities and draw with Direct3D 12.
 
 [Build](#build) · [Install](#install) · [Plugin guide](docs/PLUGINS.md) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md)
 
@@ -16,7 +14,7 @@ A Windows x64 runtime for GTA VI story-mode plugins under Larp. Build one file, 
 | Plugin API | SHVI C ABI `1.18` · SDK headers derived from `0.8.1` |
 | Native catalog | 6,829 build-specific IDs, including two denied entries |
 
-**Offline story mode only.** The DLL ships without a trainer or menu. It does not include the game, a launcher, a proxy DLL or GTA V plugin compatibility. Use only trusted plugins. An ASI runs native code inside the host process.
+**Offline story mode only.** The runtime does not include a trainer or support GTA V plugins. Only install plugins you trust. ASI plugins run native code inside the host process.
 
 ## Build
 
@@ -66,16 +64,8 @@ ctest --preset test
 
 The suite includes a simulated host, API and lifetime checks, a native catalog fixture, Windows WARP rendering tests and a source archive audit. See [validation and limits](docs/VALIDATION.md) for the separate in-game results.
 
-## Project ownership
+## License
 
-**[SpiderMan-Park](https://github.com/SpiderMan-Park) is the sole author, owner and maintainer of [ScriptViceHookVI](https://github.com/SpiderMan-Park/ScriptViceHookVI), an independent project.**
-
-The [initial commit](https://github.com/SpiderMan-Park/ScriptViceHookVI/tree/140f621c0e59601f1a8de1432858e0c0aad3ee4c) preserves the source embedded in the tested DLL. The main branch separates dependencies from the SDK, adds a standalone test build and unifies version reporting.
-
-## Code, data and licenses
-
-- The runtime includes code from ScriptHook VI 0.8.1 and is licensed under [GPL-3.0-or-later](LICENSE).
-- The unchanged GTA VI NativeDB is credited to the ScriptHook VI contributors under [CC BY 4.0](data/LICENSE).
-- [NOTICE.txt](NOTICE.txt) records the source revision and the licenses for Dear ImGui, MinHook and the VISE header.
+ScriptViceHookVI is licensed under [GPL-3.0-or-later](LICENSE). The GTA VI NativeDB is distributed unchanged under [CC BY 4.0](data/LICENSE). See [NOTICE.txt](NOTICE.txt) for credits and third-party licenses.
 
 This independent project is unaffiliated with Rockstar Games or Take-Two Interactive. All game names and trademarks belong to their respective owners.
