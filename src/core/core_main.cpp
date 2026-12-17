@@ -2,6 +2,11 @@
 // Loads one private directory only. No proxy, out-of-process helper, console or trainer.
 #include "builtin.h"
 #include "build_version.h"
+#include "plugin_plan.h"
+#include "profiles.h"
+#include "resource_service.h"
+#include <shvi/services.h>
+#include <shvi/host.h>
 #include <vise.h>
 #include <intrin.h>
 #include "callbacks.h"
@@ -43,6 +48,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <unordered_set>
 #include <vector>
@@ -52,11 +58,14 @@ void RunBenchmarkPostPhysicsCallback();
 namespace {
 
 // A plugin file in shvi\plugins and the module loaded for it.
+struct ViseGuest;
 struct PluginRecord {
     std::wstring name;          // file name, e.g. trainer.asi
     std::wstring copy;          // the copy it was loaded from (hot reload), else empty
     HMODULE module = nullptr;   // null: not loaded (failed, or skipped)
     int rc = SHVI_E_NOT_READY;  // shvi_plugin_load's result
+    std::string id, version, reason;
+    std::shared_ptr<ViseGuest> guest;
 };
 
 // shvi\hot_reload.on: plugins load from copies and reload when their file changes (ReloadChangedPlugins).
@@ -92,6 +101,11 @@ struct Core {
     std::unordered_set<uint64_t> bound;
     HotReload hot;
     std::wstring pluginDir;
+    std::vector<std::string> capabilities;
+    std::mutex claimMu;
+    std::unordered_map<std::string, HMODULE> claims;
+    std::string profileId;
+    bool overlayAvailable=false, portable=false, freezeReload=false;
     std::vector<pe::Region> titleCode;
     const vise_host_api_v1* adapter=nullptr;
     vise_handle_t tick{};
@@ -289,6 +303,10 @@ int ApiScriptRegister(void* module, shvi_script_fn fn, void* user) {
 void ApiModuleUnregister(void* module) {
     if (!g) return;
     module = OwnerOf(module);
+    {
+        std::lock_guard lock(g->claimMu);
+        std::erase_if(g->claims,[module](const auto& item){return item.second==module;});
+    }
     g->scheduler.RemoveOwner(module);
     g->tickCallbacks.RemoveOwner(module);
     g->keys.RemoveOwner(module);
@@ -1035,6 +1053,8 @@ std::string Narrow(const std::wstring& w) {
 
 std::wstring PluginsDir() {return g->pluginDir;}
 #include "registration.inc"
+#include "services.inc"
+#include "vise_guest.inc"
 
 // No C++ objects in these two: __try can't coexist with unwinding in one frame.
 bool SehPluginLoad(shvi_plugin_load_fn load, int* rc, DWORD* code) {
@@ -1064,7 +1084,7 @@ std::wstring CopyPlugin(const std::wstring& name) {
 }
 
 // Loads shvi\plugins\<name>, or the copy made of it by CopyPlugin, and calls its shvi_plugin_load.
-PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy) {
+PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy, std::string_view api="auto") {
     PluginRecord r;
     r.name = name;
     r.copy = copy;
@@ -1074,6 +1094,7 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy) {
     if(attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))
        || !ValidDir(PluginsDir()) || !ValidDir(g->host.shviDir) || GetModuleHandleW(name.c_str())){
         SHVI_LOG("plugin %s skipped (unavailable, linked or duplicate)",n.c_str());
+        r.reason="Unavailable, linked or already loaded";
         return r;
     }
     DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32;
@@ -1087,22 +1108,31 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy) {
     HMODULE m = LoadLibraryExW(path.c_str(), nullptr, flags);
     loadingBatch=nullptr;
     if (!m) {
-        SHVI_LOG("plugin %s: LoadLibrary failed (%lu)", n.c_str(), GetLastError());
+        const DWORD error=GetLastError();
+        r.reason="Windows loader error "+std::to_string(error);
+        if (error==126) r.reason+=" (check required DLLs)";
+        if (error==193) r.reason+=" (expected a Windows x64 plugin)";
+        SHVI_LOG("plugin %s: %s", n.c_str(),r.reason.c_str());
         if (!r.copy.empty()) g->hot.store->Discard(r.copy);
         r.copy.clear();
         return r;
     }
     auto load = reinterpret_cast<shvi_plugin_load_fn>(GetProcAddress(m, "shvi_plugin_load"));
+    auto viseInit = reinterpret_cast<vise_plugin_entry_fn>(GetProcAddress(m, "vise_plugin_init"));
+    const bool guest=api=="vise";
     bool direct=false;
     for(const auto& item:batch.pending)
-        if(item.owner==m && PublishRegistration(item)) direct=true;
+        if(api=="auto" && item.owner==m && PublishRegistration(item)) direct=true;
     if(!load && direct){
         r.module=m;r.rc=SHVI_OK;
         SHVI_LOG("plugin %s: registered via direct imports",n.c_str());
         return r;
     }
-    if (!load) {
-        SHVI_LOG("plugin %s: no supported registration, skipped", n.c_str());
+    if (guest ? !viseInit : !load) {
+        r.reason=guest ? "Missing vise_plugin_init" : viseInit ?
+            "VISE entry requires an explicit api=vise manifest" : "No matching SHVI entry point";
+        r.rc=SHVI_E_UNSUPPORTED;
+        SHVI_LOG("plugin %s: %s, skipped", n.c_str(),r.reason.c_str());
         ReleaseMod(m);
         if (!r.copy.empty()) g->hot.store->Discard(r.copy);
         r.copy.clear();
@@ -1111,16 +1141,22 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy) {
     r.module = m;
     DWORD code = 0;
     initializingModule=m;
-    const bool initialized=SehPluginLoad(load,&r.rc,&code);
+    bool initialized=true;
+    if (guest) {
+        r.guest=std::make_shared<ViseGuest>(m);
+        r.rc=r.guest->Start(viseInit);
+    } else initialized=SehPluginLoad(load,&r.rc,&code);
     initializingModule=nullptr;
     if (!initialized) {
         SHVI_LOG("plugin %s: shvi_plugin_load faulted (0x%08lX)", n.c_str(), static_cast<unsigned long>(code));
         r.rc = SHVI_E_INVALID_ARG;
+        r.reason="Plugin initialization fault";
     } else {
         SHVI_LOG("plugin %s: load returned %d%s", n.c_str(), r.rc, r.copy.empty() ? "" : " (from a copy)");
     }
     // A plugin that failed stays loaded (it may have started threads), with nothing registered.
     if (r.rc != SHVI_OK) {
+        if(r.reason.empty()) r.reason="Initialization returned "+std::to_string(r.rc);
         Retire retire(m);
         ApiModuleUnregister(m);
         g->scheduler.DropOwnerNow(m);
@@ -1148,7 +1184,8 @@ bool UnloadPlugin(PluginRecord& r) {
     }
     if (r.rc == SHVI_OK) {
         // No new window callbacks can start during plugin shutdown.
-        if (auto unload = reinterpret_cast<shvi_plugin_unload_fn>(GetProcAddress(r.module, "shvi_plugin_unload"))) {
+        if (r.guest) r.guest->Stop();
+        else if (auto unload = reinterpret_cast<shvi_plugin_unload_fn>(GetProcAddress(r.module, "shvi_plugin_unload"))) {
             DWORD code = 0;
             if (!SehPluginUnload(unload, &code))
                 SHVI_LOG("plugin %s: shvi_plugin_unload faulted (0x%08lX)", n.c_str(), static_cast<unsigned long>(code));
@@ -1176,6 +1213,7 @@ bool UnloadPlugin(PluginRecord& r) {
 }
 
 void LoadPlugins() {
+    PrepareServices();
     if (!ValidDir(g->host.shviDir)||!ValidDir(PluginsDir())) return;
     auto files = reload::ListDir(PluginsDir(), L".asi");
     if (files.empty()) {
@@ -1183,12 +1221,37 @@ void LoadPlugins() {
         if (g->hot.on) g->hot.watcher.Prime(files);
         return;
     }
-    std::vector<reload::DirEntry> loaded;  // the watcher's baseline: a file not in it is tried again
-    for (auto& f : files) {
+    std::vector<std::wstring> names;
+    for (const auto& f: files) names.push_back(f.name);
+    const bool allowVise=!GetModuleHandleW(L"vise_core.dll") && (!g->adapter || g->portable);
+    auto plan=plugins::BuildPlan(PluginsDir(), names,
+        {SHVI_ABI_MAJOR,SHVI_ABI_MINOR,ApiGameBuild(),g->capabilities,allowVise});
+    if (plan.hasManifests) g->freezeReload=true;
+    std::unordered_set<std::string> ready;
+    std::vector<reload::DirEntry> loaded;
+    for (const auto& f: plan.rejected) Reject(f.name,f.id,f.version,f.reason);
+    for (const auto& f : plan.load) {
+        if (f.api=="vise" && GetModuleHandleW(L"vise_core.dll")) {
+            Reject(f.name,f.id,f.version,"VISE already owns this guest API");
+            continue;
+        }
+        const auto missing=std::find_if(f.dependencies.begin(), f.dependencies.end(),
+            [&](const std::string& id){return !ready.contains(id);});
+        if (missing!=f.dependencies.end()) {
+            Reject(f.name,f.id,f.version,"Dependency did not start: "+*missing);
+            continue;
+        }
         std::wstring copy;
         if (g->hot.on && (copy = CopyPlugin(f.name)).empty()) continue;
-        g->plugins.push_back(LoadPlugin(f.name, copy));
-        loaded.push_back(f);
+        auto record=LoadPlugin(f.name, copy, f.api);
+        record.id=f.id;
+        record.version=f.version;
+        if (record.module && record.rc==SHVI_OK) ready.insert(f.id);
+        g->plugins.push_back(std::move(record));
+        if(g->hot.on) {
+            auto original=std::find_if(files.begin(),files.end(),[&](const auto& file){return file.name==f.name;});
+            if(original!=files.end())loaded.push_back(*original);
+        }
     }
     if (g->hot.on) g->hot.watcher.Prime(loaded);
 }
@@ -1206,6 +1269,12 @@ void ReloadChangedPlugins() {
     std::uint64_t now = GetTickCount64();
     if (now < g->hot.nextScanMs) return;
     g->hot.nextScanMs = now + HotReload::kScanEveryMs;
+    if (g->freezeReload) return;
+    if (plugins::HasManifests(PluginsDir())) {
+        g->freezeReload=true;
+        SHVI_LOG("hot reload suspended: plugin manifests require a restart");
+        return;
+    }
     for (const auto& c : g->hot.watcher.Update(reload::ListDir(PluginsDir(), L".asi"), now)) {
         const std::string n = Narrow(c.name);
         PluginRecord* old = FindPlugin(c.name);
@@ -1228,6 +1297,8 @@ void ReloadChangedPlugins() {
             continue;
         }
         PluginRecord fresh = LoadPlugin(c.name, copy);
+        fresh.id=plugins::LegacyId(c.name);
+        fresh.version="0.0.0";
         const bool ok = fresh.module && fresh.rc == SHVI_OK;
         toast::Default().Push(n + (wasLoaded ? (ok ? " reloaded" : " failed to reload") : (ok ? " loaded" : " failed to load")),
                                0);
@@ -1238,6 +1309,10 @@ void ReloadChangedPlugins() {
 
 // Before LoadPlugins. Off unless shvi\hot_reload.on exists.
 void StartHotReload() {
+    if (plugins::HasManifests(PluginsDir())) {
+        SHVI_LOG("manifest mode: restart after changing plugins or their dependencies");
+        return;
+    }
     if (GetFileAttributesW((g->host.shviDir + L"\\hot_reload.on").c_str()) == INVALID_FILE_ATTRIBUTES) return;
     wchar_t temp[MAX_PATH + 1];
     DWORD n = GetTempPathW(static_cast<DWORD>(std::size(temp)), temp);
@@ -1306,7 +1381,7 @@ int FinishStart(std::unique_ptr<Core> core, pe::Module exe, ResolveResult rr, st
     ResolveCatalog(*core);
     core->scheduler.SetBoundary(ResetDispatch);
     g = core.release();  // lives for the process
-    SHVI_LOG("active profile: %d natives resolved, ABI 1.18",g->boundCount);
+    SHVI_LOG("profile %s: %d natives resolved, ABI %u.%u",g->profileId.c_str(),g->boundCount,SHVI_ABI_MAJOR,SHVI_ABI_MINOR);
     StartHotReload();
     LoadPlugins();
     RecordCount();
@@ -1356,16 +1431,19 @@ int Start(HostInfo hostIn, StartKind kind) {
     SHVI_LOG("ScriptHook VI core, ABI %d.%d. Host %s %s (%s start)", SHVI_ABI_MAJOR, SHVI_ABI_MINOR,
              Narrow(host.exeName).c_str(), host.version.ToString().c_str(), StartKindName(kind));
     auto title=pe::Module::FromLoaded(host.exe);
-    if (!title || title->image.size!=184995840u || !db::Embedded().Valid()){
+    if (!title || !db::Embedded().Valid()){
         SHVI_LOG("Unrecognized title or missing built-in catalog. No plugins started.");
         return SHVI_E_UNSUPPORTED;
     }
     const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(host.exe);
     const auto* peh=reinterpret_cast<const IMAGE_NT_HEADERS64*>(title->image.begin+dos->e_lfanew);
-    if(peh->FileHeader.TimeDateStamp!=1794606036u || peh->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64){
-        SHVI_LOG("Unsupported game build. Expected Xbox 1.0.2.1.");
+    const auto selected=profiles::Match(peh->FileHeader.TimeDateStamp,title->image.size,peh->FileHeader.Machine);
+    if (!selected || selected->build!=db::Embedded().table.peTimestamp) {
+        SHVI_LOG("Unsupported build %lu, image %zu. No profiles matched. No plugins started.",
+                 peh->FileHeader.TimeDateStamp,title->image.size);
         return SHVI_E_UNSUPPORTED;
     }
+    core->profileId=selected->id;
     core->titleCode=title->ExecutableRegions();
     core->pluginDir=host.shviDir+L"\\plugins";
     if(!ValidDir(host.shviDir)||!ValidDir(core->pluginDir))return SHVI_E_UNSUPPORTED;
@@ -1395,6 +1473,7 @@ int Start(HostInfo hostIn, StartKind kind) {
     if (GetFileAttributesW((host.shviDir + L"\\overlay.off").c_str()) != INVALID_FILE_ATTRIBUTES) {
         SHVI_LOG("overlay: off (shvi\\overlay.off)");
     } else if (overlay::Install(&draw::List())) {
+        core->overlayAvailable=true;
         SHVI_LOG("overlay: installed");
     } else {
         SHVI_LOG("overlay: not installed; plugins run without drawing");
@@ -1456,9 +1535,16 @@ title::GameImageRule ModsFolderImageRule() {
     return {{"game_scarlett_master.pdb"}, {L"larp-image-"}, 64u << 20};
 }
 
-// Prefer the user's original plugin directory, but accept an existing upstream layout.
+static bool SafeMode(const std::wstring& path) {
+    const auto attr=GetFileAttributesW((path+L"\\safe_mode.on").c_str());
+    if (attr!=INVALID_FILE_ATTRIBUTES) return true;
+    const auto e=GetLastError();
+    return e!=ERROR_FILE_NOT_FOUND && e!=ERROR_PATH_NOT_FOUND;
+}
+// A safety flag in the primary directory takes precedence over legacy plugins.
 std::wstring ModsShviDir() {
     auto root=CoreDir(), own=root+L"\\ScriptHookVI", upstream=root+L"\\shvi";
+    if(SafeMode(own))return own;
     auto hasFiles=[](const std::wstring& dir){
         auto p=dir+L"\\plugins";
         return ValidDir(dir)&&ValidDir(p)&&!reload::ListDir(p,L".asi").empty();
@@ -1486,6 +1572,11 @@ int FindTitleInModsFolder(HostInfo* out) {
     CreateDirectoryW(plugins.c_str(), nullptr);
     if(!ValidDir(plugins))return SHVI_E_BLOCKED;
     log::Init(shviDir + L"\\shvi.log");
+    SHVI_LOG("ScriptViceHookVI %s",build::version);
+    if(SafeMode(shviDir)) {
+        SHVI_LOG("Safe mode: remove safe_mode.on and restart to enable plugins. No game hooks installed.");
+        return SHVI_E_BLOCKED;
+    }
     wchar_t buf[MAX_PATH * 2];
     DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
     SHVI_LOG("ScriptHook VI core, ABI %d.%d. Loaded from a mods folder by %s; waiting for the title image",
@@ -1602,6 +1693,7 @@ void RunBenchmarkPostPhysicsCallback() {
 
 #include "exports.inc"
 #include "adapter.inc"
+#include "portable.inc"
 }  // namespace shvi
 
 extern "C" __declspec(dllexport) const shvi_api* shvi_get_api(std::uint32_t abiMajor) {

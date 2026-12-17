@@ -1,0 +1,86 @@
+# Plugin manifests
+
+A plugin can declare what it needs before Windows loads its code. The sidecar is optional in the normal Larp runtime. The player still needs only `ScriptHookVI.dll` for the runtime itself.
+
+## Turn a plugin off
+
+For `Compass.asi`, save this as `Compass.shvi.json` beside the ASI in the active plugin directory, normally `Larp/mods/ScriptHookVI/plugins`. Restart the game after changing a manifest.
+
+```json
+{
+  "enabled": false
+}
+```
+
+Set `enabled` to `true` to allow it to load again. An omitted field keeps its default. A missing or malformed dependency affects only the plugin that requires it and the plugins downstream of it.
+
+## Declare a dependency
+
+Suppose `MapData.asi` publishes version 1.10.0. Its `MapData.shvi.json` identifies the provider.
+
+```json
+{
+  "id": "example.map-data",
+  "version": "1.10.0"
+}
+```
+
+The following `Compass.shvi.json` specifies the minimum version of that provider, excludes a conflicting plugin and selects the SHVI entry point.
+
+```json
+{
+  "id": "example.compass",
+  "version": "2.0.0",
+  "api": "shvi",
+  "minAbi": "1.18",
+  "gameBuild": 1794606036,
+  "capabilities": ["host.larp", "script_tick", "present"],
+  "dependencies": {
+    "example.map-data": "1.9.2"
+  },
+  "conflicts": ["example.legacy-compass"]
+}
+```
+
+Version components are compared numerically, so 1.10.0 satisfies 1.9.2. Versions are inclusive minima. Use `"*"` when any version will do. The host never searches the network for dependencies.
+
+## Fields
+
+Save a single UTF-8 JSON object of at most 64 KiB. A UTF-8 byte order mark is allowed. All fields are optional. Property names are case-sensitive. Unknown properties, duplicates and incorrect types reject the plugin.
+
+| Field | Type | Meaning when present |
+| --- | --- | --- |
+| `id` | String | A unique plugin identifier. Defaults to the ASI file stem. |
+| `version` | String | Three unsigned decimal components such as `"2.0.1"`. Defaults to `"0.0.0"`. |
+| `enabled` | Boolean | Defaults to `true`. Disabled entries do not provide dependencies or veto other plugins. |
+| `api` | String | Exactly `"auto"` (default), `"shvi"` or `"vise"`. |
+| `minAbi` | String | Required ScriptViceHookVI API major and minimum minor, for example `"1.18"`. The major must match. |
+| `gameBuild` | Number | Exact positive build ID reported by the host. The supported Larp profile uses `1794606036`. |
+| `capabilities` | Array of strings | Every named host capability must be available. |
+| `dependencies` | Object | Map of plugin IDs to minimum versions or `"*"`. Each provider must initialize successfully. |
+| `conflicts` | Array of strings | IDs of plugins that cannot run alongside this plugin. |
+
+IDs and capability names use 1 to 64 ASCII characters. Start with a letter or digit and continue with letters, digits, periods, underscores or hyphens. Matching ignores ASCII case. A legacy filename outside this grammar still works with a private ID. Give it an explicit ID if another plugin must reference it. Every array and the dependency map allow up to 128 unique entries. A plugin cannot conflict with itself or list a dependency as a conflict.
+
+Build IDs and version components fit in unsigned 32-bit integers. Write decimal digits without leading zeroes, signs or exponents. The ABI major must be positive. Version ranges, prerelease suffixes and wildcards inside version numbers are unsupported.
+
+## Interfaces and capabilities
+
+- `auto` accepts the standard `shvi_plugin_load` entry point and compatible legacy direct registrations.
+- `shvi` requires `shvi_plugin_load`. See the [plugin guide](PLUGINS.md) for the callback contract.
+- `vise` explicitly selects the offline VISE 1.1 guest subset and requires `vise_plugin_init`. The runtime declines this path when a separate VISE core already owns it. A VISE guest still needs to check which functions are supported.
+
+Choose the required features individually. The host reports `script_tick`, `diagnostics` and `claims`. Depending on the session, it can also offer `natives`, `resources`, `keyboard`, `entities` and `present`. A capability indicates that its service is available. Check individual native calls and their return values at runtime.
+
+One host identifier is active at a time. Use `host.larp` for the integrated Larp profile or `host.vise` for a session driven by an external VISE callback host. The optional cooperative host accepts only plugins explicitly requiring `host.portable`. A plugin that specifies this identifier will be rejected by other hosts. The `api` selector and the host identifier describe different sides of the connection. A VISE guest running under Larp selects `"api": "vise"` and can require `"host.larp"`.
+
+## Startup and diagnostics
+
+1. The host reads sidecars only for discovered ASIs in the active directory. Paths in manifests cannot select another binary. Missing files, linked entries, directories in place of files and ambiguous file names are rejected.
+2. The planner excludes malformed and disabled plugins. It checks portable host opt-in and VISE guest availability before assigning IDs, so an ineligible plugin cannot reserve an ID or veto another plugin. It then rejects duplicate IDs, host mismatches, missing or outdated providers and dependency cycles. A rejected provider makes all of its consumers unavailable.
+3. A conflict declared by either of two otherwise eligible plugins rejects both. All conflict pairs are evaluated together. An absent or ineligible plugin cannot block a healthy one.
+4. Providers load before their consumers. Among currently ready plugins, the case-insensitive file name determines order. If a provider fails at initialization, its consumers are skipped. Check `shvi.log` for the earliest failure in the dependency chain.
+
+A sidecar with an invalid manifest never falls back to an unrestricted load. Any `*.shvi.json` in the active directory, even an orphan, disables hot reload for that session. A failed directory scan also disables reload. Restart after editing the directory. Only load plugins you trust. Native ASIs execute with the host's privileges.
+
+For legacy plugins, a reload keeps the same filename-derived ID and default version `0.0.0`. For example, `North.Map.ASI` becomes `north.map`, and `Morning Ride.asi` receives the private ID `@morning ride`.

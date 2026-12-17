@@ -2,6 +2,8 @@
 
 The standard entry point receives a pointer to [`shvi_api`](../sdk/include/shvi/shvi.h). An ASI built this way only needs the public headers. It receives its function pointers when the host loads it.
 
+For a ready-to-build project, see the [native examples](../sdk/examples/native/README.md). The [checker](CHECKER.md) inspects ASIs without running them. Describe dependencies in a [manifest](MANIFESTS.md) and query [optional services](SERVICES.md) at run time. The SDK also contains a [data pack reader](RESOURCES.md) and independent [Lua and C# bridges](SCRIPTING.md).
+
 ## Minimal plugin
 
 Save the following as `hello.cpp`. It registers a tick callback and writes one message on the first gameplay tick. It changes no game state.

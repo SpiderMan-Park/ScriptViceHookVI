@@ -1,6 +1,6 @@
 #pragma once
 // One build identifier for the direct ABI, VISE descriptor and Windows resources.
 namespace shvi::build {
-inline constexpr char version[] = "@PROJECT_VERSION@";
-inline constexpr char directVersion[] = "@PROJECT_VERSION@-larp";
+inline constexpr char version[] = "@PROJECT_VERSION@-@SHVI_PRERELEASE@";
+inline constexpr char directVersion[] = "@PROJECT_VERSION@-@SHVI_PRERELEASE@-larp";
 }

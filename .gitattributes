@@ -8,6 +8,7 @@
 *.md text eol=lf
 *.py text eol=lf
 third_party/** linguist-vendored
+sdk/examples/lua/third_party/lua/** linguist-vendored -whitespace
 third_party/vise/include/vise.h -text
 data/vi.json -text linguist-generated
 sdk/include/shvi/natives_meta.inc linguist-generated

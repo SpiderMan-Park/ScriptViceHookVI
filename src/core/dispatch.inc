@@ -38,6 +38,7 @@ void ApiNativeInit(uint64_t hash) {
     s.fiber=FiberScheduler::InScript()?GetCurrentFiber():nullptr;
     s.hash=db::Embedded().Normalize(hash);
     s.pending=true;
+    if(g->portable) { s.error=SHVI_E_UNSUPPORTED; return; }
     if(!s.hash)s.error=SHVI_E_UNSUPPORTED;
 }
 void ApiNativePush64(uint64_t value) {
@@ -87,7 +88,7 @@ uint64_t* ApiNativeCall() {
     return s.result;
 }
 int ApiNativeExists(uint64_t key) {
-    if(!g||g->guard.Latched()||!key)return 0;
+    if(!g||g->portable||g->guard.Latched()||!key)return 0;
     const auto h=db::Embedded().Normalize(key);
     if(g->adapter){
         if(h==EngineHash("UI_DRAW_RECT")||h==EngineHash("UI_DRAW_TEXT")||h==EngineHash("STRING_HASH"))return 1;

@@ -1,10 +1,12 @@
 // Compatibility with explicit VISE 1.1 callback hosts. This path runs only after
 // an explicit opt-in from outside the mods folder. It never maps or searches a game.
 class CallbackProfile final:public GameProfile {
+    uint32_t target_;
 public:
+    explicit CallbackProfile(uint32_t target=profiles::scarlett.build):target_(target){}
     const char* Name()const override{return "gta6";}
     bool Matches(const HostInfo&)const override{return false;}
-    uint32_t Build()const override{return 1794606036u;}
+    uint32_t Build()const override{return target_;}
     std::vector<std::wstring_view> AntiCheatModules()const override{
         return {L"BEClient_x64.dll",L"BEClient.dll",L"EasyAntiCheat_EOS.dll",L"EasyAntiCheat_x64.dll",L"EasyAntiCheat.dll"};
     }
@@ -19,10 +21,16 @@ static std::recursive_mutex adapterLock;
 static thread_local bool busyTick=false;
 static bool pendingStop=false;
 static std::atomic<bool> callbackActive=false;
+static bool callbackBlocked=false;
+static DWORD portableThread=0;
+static vise_host_api_v1 portableAdapter{};
 static void StopCallbackHost(){
     auto host=g->adapter;
     host->unregister_tick(host->ctx,g->tick);
     for(auto i=g->plugins.rbegin();i!=g->plugins.rend();++i)if(i->module)UnloadPlugin(*i);
+    WithdrawServices();
+    resources::Stop();
+    portableThread=0;
     delete std::exchange(g,nullptr);
     draw::FinishTick(false);staging={};pendingStop=false;
 }
@@ -30,7 +38,7 @@ static void VISE_CALL HostStep(void*,double){
     if(busyTick||!callbackActive)return;
     std::unique_lock guard(adapterLock,std::try_to_lock);
     if(!guard.owns_lock()||!callbackActive||!g||!g->adapter||g->guard.Latched())return;
-    for(auto m:g->antiCheat)if(GetModuleHandleW(m.data())){g->guard.Latch("protected session");g_pluginsRun=false;return;}
+    for(auto m:g->antiCheat)if(GetModuleHandleW(m.data())){g->guard.Latch("protected session");callbackBlocked=true;g_pluginsRun=false;return;}
     const bool fiber=IsThreadAFiber()!=FALSE;
     busyTick=true;
     ++g->frameNo;g->scriptTid=GetCurrentThreadId();
@@ -43,14 +51,16 @@ static void VISE_CALL HostStep(void*,double){
     busyTick=false;
     if(pendingStop)StopCallbackHost();
 }
-VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info){
+static vise_status_t StartCallbackHost(const vise_host_api_v1* host,vise_plugin_info_v1* info, uint32_t target){
     if(!host||!info)return VISE_ERR_INVALID_ARG;
     if(!vise_host_compatible(host))return VISE_ERR_ABI_MISMATCH;
     if(!host->register_tick||!host->unregister_tick||!host->query_capability||!host->invoke_native)return VISE_ERR_UNAVAILABLE;
     std::unique_lock guard(adapterLock,std::try_to_lock);
     if(!guard.owns_lock()||autoStartScheduled||g_startClaimed.load()||g)return VISE_ERR_ALREADY_REGISTERED;
+    if(callbackBlocked)return VISE_ERR_UNAVAILABLE;
     auto core=std::make_unique<Core>();
-    core->profile=std::make_unique<CallbackProfile>();
+    core->portable=host==&portableAdapter;
+    core->profile=std::make_unique<CallbackProfile>(target);
     core->gameName=core->profile->Name();
     core->antiCheat=core->profile->AntiCheatModules();
     auto flags=core->profile->OnlineCommandLineFlags();
@@ -62,11 +72,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info){
     core->adapterNatives=host->query_capability(host->ctx,{"natives",7},&cap)==VISE_OK&&cap;
     const auto& catalog=db::Embedded();
     if(!catalog.Valid())return VISE_ERR_INTERNAL;
-    core->nativeIds=NativeIdIndex(catalog.table);
+    if (!core->portable) core->nativeIds=NativeIdIndex(catalog.table);
     core->boundCount=core->adapterNatives?static_cast<int>(catalog.toName.size()):0;
     core->adapter=host;
     core->scheduler.SetBoundary(ResetDispatch);
     core->host.shviDir=ModsShviDir();
+    if(SafeMode(core->host.shviDir))return VISE_ERR_UNAVAILABLE;
     core->pluginDir=core->host.shviDir+L"\\plugins";
     *info = {sizeof(*info), VISE_ABI_MAJOR, VISE_ABI_MINOR,
              {"ScriptHookVI", sizeof("ScriptHookVI") - 1},
@@ -74,11 +85,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info){
     auto rc=host->register_tick(host->ctx,HostStep,nullptr,&core->tick);
     if(rc!=VISE_OK)return rc;
     g=core.release();
-    LoadPlugins();
-    RecordCount();
-    g_pluginsRun=true;
+    try { LoadPlugins(); RecordCount(); }
+    catch (...) { StopCallbackHost(); return VISE_ERR_INTERNAL; }
+    g_pluginsRun=!g->portable;
     callbackActive=true;
     return VISE_OK;
+}
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info){
+    try { return StartCallbackHost(host,info,profiles::scarlett.build); }
+    catch (...) { return VISE_ERR_INTERNAL; }
 }
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host){
     if(!callbackActive)return;

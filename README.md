@@ -2,37 +2,18 @@
 
 **English** · [Simplified Chinese](README.zh-CN.md)
 
-**ScriptViceHookVI** loads ASI plugins for GTA VI story mode under Larp on Windows x64. Plugins use `ScriptHookVI.dll` to run scripts, call game natives, query entities and draw with Direct3D 12.
+Load ASI mods for GTA VI offline story mode under Larp on Windows x64. The runtime fits in one DLL. Install the plugins you want separately.
 
-[Build](#build) · [Install](#install) · [Plugin guide](docs/PLUGINS.md) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md)
+[**Download the runtime**](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-Runtime.zip) · [SDK for mod authors](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.1/ScriptViceHookVI-SDK.zip) · [2.0.0-rc.1 release notes and checksums](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.1)
 
-| Component | Supported target |
-| --- | --- |
-| Runtime | `0.8.1.2` · community prerelease |
-| Host tested | Larp 1.3.0 on Windows x64 |
-| Title profile | Scarlett `1.0.2.1` · build key `1794606036` |
-| Plugin API | SHVI C ABI `1.18` · SDK headers derived from `0.8.1` |
-| Native catalog | 6,829 build-specific IDs, including two denied entries |
+**Prerelease.** Tested with Larp 1.3.0 and Scarlett 1.0.2.1 (build `1794606036`). Other title builds have no verified profile. GTA V ASIs are incompatible. Only use trusted mods. Each ASI runs native code inside Larp.
 
-**Offline story mode only.** The runtime does not include a trainer or support GTA V plugins. Only install plugins you trust. ASI plugins run native code inside the host process.
+## Install or upgrade
 
-## Build
-
-Use an **x64 Native Tools** shell with MSVC, the Windows SDK, CMake 3.24+, Ninja and Python 3.10+. All source dependencies are in this repository. No game installation or network connection is required to compile.
-
-```powershell
-cmake --preset release
-cmake --build --preset release
-python tools/verify_package.py build/release/ScriptHookVI.dll
-```
-
-The output is `build/release/ScriptHookVI.dll`. The verifier compares the embedded source, notices, licenses and native database with your checkout.
-
-## Install
-
-1. Close Larp. Copy `ScriptHookVI.dll` to its top-level `mods` folder, beside the `bin` folder.
-2. Place compatible x64 plugins under `mods/ScriptHookVI/plugins`.
-3. Start Larp in offline story mode. Read `mods/ScriptHookVI/shvi.log` for the active build and plugin status.
+1. Close Larp. If upgrading, back up the existing DLL outside `mods`. Keep your plugins and settings.
+2. Extract `ScriptHookVI.dll` from the runtime ZIP to `Larp/mods`. The `mods` and `bin` folders sit next to each other.
+3. Put compatible x64 ASIs and their supplied files in `Larp/mods/ScriptHookVI/plugins`. Create the folder if needed.
+4. Start offline story mode. Check `Larp/mods/ScriptHookVI/shvi.log` for the runtime version and the result for each plugin.
 
 ```text
 Larp/
@@ -46,26 +27,47 @@ Larp/
         └── shvi.log
 ```
 
-**An empty plugin folder is a valid installation.** By default, the runtime logs its idle state and leaves game callbacks uninstalled. Add an ASI and restart. If only the legacy `mods/shvi/plugins` directory contains ASIs, that directory and its adjacent log are used instead. The runtime selects one directory per session.
+The runtime has no trainer or built-in menu. With no plugins it stays idle by default. If only the legacy `mods/shvi/plugins` directory contains ASIs, the runtime uses that directory and writes `mods/shvi/shvi.log`. It selects one directory per run.
 
-## Develop a plugin
+## If a mod prevents startup
 
-Use the [C function table](sdk/include/shvi/shvi.h) for new plugins. It exposes script fibers, per-frame callbacks, native calls, entity queries, HUD text, input and rendering. Entity references occupy 16 bytes. Use the [plugin guide](docs/PLUGINS.md) for a minimal example and callback restrictions.
+- **Skip all plugins.** Close Larp and create an empty file named `safe_mode.on` inside `Larp/mods/ScriptHookVI`. Check that Windows did not append `.txt`. On restart, ScriptViceHookVI skips its plugins and game hooks. Rename the file to `safe_mode.off` to resume on the following start.
+- **Disable one plugin.** For `Compass.asi`, set `"enabled": false` in the adjacent `Compass.shvi.json`, keeping the other settings. If the file does not exist, create it with `{"enabled": false}`. Restart Larp.
+- **Find a missing dependency.** Check the first relevant `skipped` entry in the log. The [manifest guide](docs/MANIFESTS.md) explains version checks, provider order and conflicts. Restart after changes. A manifest in the plugins folder disables hot reload.
 
-The catalog records how each name was identified. A bound ID establishes a handler match for this build. It does not certify the name, argument layout or behavior of every entry.
+## Develop a mod
 
-## Run offline tests
+The [SDK guide](docs/SDK.md) starts with a plugin that logs one line on the first gameplay tick. The SDK ZIP includes all examples. The player runtime needs neither a compiler nor a scripting runtime by itself.
+
+| Goal | Guide |
+| --- | --- |
+| Use the SHVI 1.18 C ABI, native calls, entities, input or rendering | [Plugin guide](docs/PLUGINS.md) · [C++ examples](sdk/examples/native) |
+| Check capabilities, diagnose loading and reserve a shared key | [Optional services](docs/SERVICES.md) |
+| Share named files with other plugins | [Read-only data packs](docs/RESOURCES.md) |
+| Build a Lua or C# tick and logging bridge | [Scripting examples](docs/SCRIPTING.md) |
+| Inspect an ASI without running it or look up a native | [Offline checker](docs/CHECKER.md) |
+
+Version 2.0 keeps the SHVI 1.18 table and adds separately versioned services. VISE guest support is opt-in and limited to a subset. Packs supply data to cooperating plugins. They do not replace game archives or provide VISE-VFS. See [validation and known limits](docs/VALIDATION.md) for the tested combinations.
+
+## Build and test
+
+Use an x64 MSVC developer shell with the Windows SDK, CMake 3.24+, Ninja and Python 3.10+. Building the runtime and running the core tests requires no game installation or network access.
 
 ```powershell
+cmake --preset release
+cmake --build --preset release
+python -B tools/verify_package.py build/release/ScriptHookVI.dll
+python -B tools/package_release.py
+
 cmake --preset test
 cmake --build --preset test
 ctest --preset test
 ```
 
-The suite includes a simulated host, API and lifetime checks, a native catalog fixture, Windows WARP rendering tests and a source archive audit. See [validation and limits](docs/VALIDATION.md) for the separate in-game results.
+The DLL is in `build/release`. The packager checks the embedded source, licenses and catalog, then writes both ZIPs to `dist/`. See [architecture](docs/ARCHITECTURE.md) for the module boundaries and build inputs.
 
 ## License
 
-ScriptViceHookVI is licensed under [GPL-3.0-or-later](LICENSE). The GTA VI NativeDB is distributed unchanged under [CC BY 4.0](data/LICENSE). See [NOTICE.txt](NOTICE.txt) for credits and third-party licenses.
+The runtime is licensed under [GPL-3.0-or-later](LICENSE). The unchanged GTA VI NativeDB is distributed under [CC BY 4.0](data/LICENSE). See [NOTICE.txt](NOTICE.txt) for attribution and third-party licenses.
 
-This independent project is unaffiliated with Rockstar Games or Take-Two Interactive. All game names and trademarks belong to their respective owners.
+This project is unaffiliated with Rockstar Games or Take-Two Interactive. Game names and trademarks belong to their respective owners.

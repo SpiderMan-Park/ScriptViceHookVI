@@ -52,6 +52,12 @@ set_target_properties(larp_layout PROPERTIES
 add_dependencies(larp_layout ScriptHookVI)
 add_test(NAME layout COMMAND larp_layout $<TARGET_FILE:ScriptHookVI>)
 set_tests_properties(layout PROPERTIES TIMEOUT 30)
+add_executable(larp_safe boot.cpp)
+set_target_properties(larp_safe PROPERTIES OUTPUT_NAME larp
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/safe/$<CONFIG>/bin")
+add_dependencies(larp_safe ScriptHookVI)
+add_test(NAME player_safe_mode COMMAND larp_safe $<TARGET_FILE:ScriptHookVI> safe)
+set_tests_properties(player_safe_mode PROPERTIES TIMEOUT 30)
 
 # The fixture imports direct entry points and also receives a C ABI table.
 # It requires a marker exported only by the synthetic shutdown host.
@@ -71,3 +77,35 @@ add_test(NAME stage_mixed COMMAND "${CMAKE_COMMAND}" -E copy_if_different
 add_test(NAME mixed_shutdown COMMAND shutdown "${shvi_test_stage}/ScriptHookVI.dll")
 set_tests_properties(stage_mixed PROPERTIES FIXTURES_SETUP dual_api TIMEOUT 30)
 set_tests_properties(mixed_shutdown PROPERTIES FIXTURES_REQUIRED dual_api TIMEOUT 60)
+
+add_executable(plugin_plan_tests plugin_plan.cpp)
+target_link_libraries(plugin_plan_tests PRIVATE runtime)
+add_test(NAME plugin_manifests COMMAND plugin_plan_tests)
+
+add_library(guest_fixture MODULE guest.cpp)
+target_link_libraries(guest_fixture PRIVATE shvi_vise)
+add_library(service_fixture MODULE service_plugin.cpp)
+target_link_libraries(service_fixture PRIVATE ScriptViceHookVI::sdk)
+set_target_properties(guest_fixture service_fixture PROPERTIES PREFIX "" SUFFIX ".asi")
+add_executable(service_host service_host.cpp)
+target_include_directories(service_host PRIVATE "${shvi_test_src}")
+target_link_libraries(service_host PRIVATE ScriptViceHookVI::sdk)
+add_dependencies(service_host ScriptHookVI guest_fixture service_fixture)
+add_test(NAME service_host COMMAND service_host $<TARGET_FILE:ScriptHookVI>
+    $<TARGET_FILE:service_fixture> $<TARGET_FILE:guest_fixture>)
+set_tests_properties(service_host plugin_manifests PROPERTIES TIMEOUT 45)
+
+add_executable(resource_service_tests resource_service.cpp)
+target_link_libraries(resource_service_tests PRIVATE runtime)
+add_test(NAME resource_packs COMMAND resource_service_tests)
+set_tests_properties(resource_packs PROPERTIES TIMEOUT 90)
+
+add_test(NAME sdk_checker COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/check_sdk.py" $<TARGET_FILE:service_fixture>
+    $<TARGET_FILE:guest_fixture> $<TARGET_FILE:mixed>)
+set_tests_properties(sdk_checker PROPERTIES TIMEOUT 30)
+
+# Keep the version consumers in sync even on localized MSVC installations
+# whose showIncludes output cannot be decoded by the build tool.
+set_property(SOURCE shutdown.cpp dll_offline.cpp pipeline.cpp APPEND PROPERTY
+    OBJECT_DEPENDS "${PROJECT_BINARY_DIR}/generated/build_version.h")

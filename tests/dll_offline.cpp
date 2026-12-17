@@ -176,7 +176,7 @@ bool checkExports(HMODULE dll) {
         "shviModsDir", "shviNativeExists", "shviRejectedPlugins", "shviStaticPtr",
         "shviStaticSlot", "shviVersion", "shvi_get_api", "showNotification", "spawnPed",
         "vise_plugin_init", "vise_plugin_shutdown", "worldGetAllObjects", "worldGetAllPeds",
-        "worldGetAllVehicles"
+        "worldGetAllVehicles", "shvi_query_service"
     };
     for (auto name : names) {
         if (!GetProcAddress(dll, name)) {

@@ -12,6 +12,8 @@ target_compile_options(runtime PRIVATE /W4)
 source_group(TREE "${PROJECT_SOURCE_DIR}/src" FILES ${runtime_sources})
 
 add_library(ScriptHookVI SHARED src/core/core_main.cpp "${SHVI_RC_FILE}")
+set_property(SOURCE src/core/core_main.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${PROJECT_BINARY_DIR}/generated/build_version.h" "${SHVI_ARCHIVE}")
 add_dependencies(ScriptHookVI shvi_resources)
 target_link_libraries(ScriptHookVI PRIVATE runtime)
 target_compile_options(ScriptHookVI PRIVATE /W4)
