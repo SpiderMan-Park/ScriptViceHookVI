@@ -1,0 +1,49 @@
+ScriptHookVI 0.8.1.2 | December 17, 2026
+Private offline Larp adaptation. Not an official upstream release. No warranty.
+Copyright (C) 2026 the ScriptHook VI contributors.
+Based on modpapi/scripthook-vi v0.8.1, GPL-3.0-or-later.
+https://github.com/L7NEG/scripthook-vi/tree/38cc442c6c39f2594a1cfbac613803c90ff5c5c4
+Changes include a self-contained build, an embedded catalog, Windows plugin loading,
+input and rendering integration, ABI adapters, startup checks and runtime diagnostics.
+Revision 2 stabilizes module enumeration on startup and updates the HUD subtitle lookup.
+No executable is extracted. No game binaries, trainer, console or sample mods are bundled.
+
+GTA VI NativeDB from the ScriptHook VI contributors, 1794606036 native_table_full.json
+from the above revision (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/).
+The database is used unchanged. The runtime builds additional lookups from its entries.
+Dear ImGui c1aaac65e896a45f81f47a4d68f9959e0f86c859. MIT, Omar Cornut and contributors.
+MinHook c3fcafdc10146beb5919319d0683e44e3c30d537. BSD-2-Clause, Tsuda Kageyu and contributors.
+VISE SDK header v0.3.2, MIT, letilav0. https://github.com/letilav0/VISE
+Direct-call ABI interoperates with the nanoeray/ScriptHookVI SDK.
+
+Runtime notes
+  Target Larp on Windows x64, offline story mode, title build 1.0.2.1 only.
+  DLL location is Larp\mods\ScriptHookVI.dll.
+  Put trusted ABI 1.x .asi plugins in Larp\mods\ScriptHookVI\plugins.
+  An existing mods\shvi\plugins tree is used only when it has ASIs and the first one does not.
+  Only one directory is loaded per run. No ASI means no game hooks by default.
+  The host creates its working directory and shvi.log on startup.
+  Activity resumes only when game-ready and offline checks pass.
+  The main interface is shvi_get_api(1), ABI 1.18. See sdk/include/shvi/shvi.h.
+  The direct-import interface is a subset. GTA V binaries are incompatible.
+  The separate VISE 1.1 adapter reports its target build, not a detected title.
+  It forwards callbacks and cannot expose game internals or enumerate pools.
+  On VI, pickup objects live in the object pool. A pickup-only pool is unavailable.
+  Module statics replace the legacy linear globals. See sdk/include/shvi/larp.h.
+  NativeDB labels include unidentified and inferred entries. Check native_exists before
+  use. Only the two entries marked deny are always excluded by the embedded catalog.
+  The direct name lookup skips twelve ambiguous names across SDKs.
+
+Resources of type RCDATA (RT_RCDATA) in this DLL
+101  notices
+102  NativeDB
+103  complete corresponding source ZIP including build scripts and third-party licenses
+104  GPL v3
+105  CC BY 4.0
+To rebuild from the ZIP use x64 MSVC, Windows SDK, Python 3.10+, CMake 3.24+ and Ninja.
+Extract resource 103 as source.zip with a PE resource viewer. Unzip to a source folder.
+At its root in an x64 Visual Studio developer shell run
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build build --target ScriptHookVI
+No network or game files are required to build the library.
+

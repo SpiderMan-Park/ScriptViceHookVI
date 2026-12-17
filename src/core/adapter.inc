@@ -1,0 +1,89 @@
+// Compatibility with explicit VISE 1.1 callback hosts. This path runs only after
+// an explicit opt-in from outside the mods folder. It never maps or searches a game.
+class CallbackProfile final:public GameProfile {
+public:
+    const char* Name()const override{return "gta6";}
+    bool Matches(const HostInfo&)const override{return false;}
+    uint32_t Build()const override{return 1794606036u;}
+    std::vector<std::wstring_view> AntiCheatModules()const override{
+        return {L"BEClient_x64.dll",L"BEClient.dll",L"EasyAntiCheat_EOS.dll",L"EasyAntiCheat_x64.dll",L"EasyAntiCheat.dll"};
+    }
+    std::vector<std::wstring_view> OnlineCommandLineFlags()const override{return {L"-online",L"-goOnline",L"-multiplayer"};}
+    ResolveResult Resolve(const HostInfo&,const pe::Module&,std::string*)override{return ResolveResult::Unsupported;}
+    NativeTarget FindTarget(uint64_t)override{return {};}
+    bool InstallTick(TickFn)override{return false;}
+    void RemoveTick()override{}
+    GameMode QueryMode(Invoker&)override{return GameMode::Unknown;}
+};
+static std::recursive_mutex adapterLock;
+static thread_local bool busyTick=false;
+static bool pendingStop=false;
+static std::atomic<bool> callbackActive=false;
+static void StopCallbackHost(){
+    auto host=g->adapter;
+    host->unregister_tick(host->ctx,g->tick);
+    for(auto i=g->plugins.rbegin();i!=g->plugins.rend();++i)if(i->module)UnloadPlugin(*i);
+    delete std::exchange(g,nullptr);
+    draw::FinishTick(false);staging={};pendingStop=false;
+}
+static void VISE_CALL HostStep(void*,double){
+    if(busyTick||!callbackActive)return;
+    std::unique_lock guard(adapterLock,std::try_to_lock);
+    if(!guard.owns_lock()||!callbackActive||!g||!g->adapter||g->guard.Latched())return;
+    for(auto m:g->antiCheat)if(GetModuleHandleW(m.data())){g->guard.Latch("protected session");g_pluginsRun=false;return;}
+    const bool fiber=IsThreadAFiber()!=FALSE;
+    busyTick=true;
+    ++g->frameNo;g->scriptTid=GetCurrentThreadId();
+    t_inTickCallback=true;
+    g->tickCallbacks.RunAfter(ResetDispatch);
+    t_inTickCallback=false;
+    if(!pendingStop)g->scheduler.Tick();
+    draw::FinishTick(true);
+    if(!fiber && IsThreadAFiber())ConvertFiberToThread();
+    busyTick=false;
+    if(pendingStop)StopCallbackHost();
+}
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host,vise_plugin_info_v1* info){
+    if(!host||!info)return VISE_ERR_INVALID_ARG;
+    if(!vise_host_compatible(host))return VISE_ERR_ABI_MISMATCH;
+    if(!host->register_tick||!host->unregister_tick||!host->query_capability||!host->invoke_native)return VISE_ERR_UNAVAILABLE;
+    std::unique_lock guard(adapterLock,std::try_to_lock);
+    if(!guard.owns_lock()||autoStartScheduled||g_startClaimed.load()||g)return VISE_ERR_ALREADY_REGISTERED;
+    auto core=std::make_unique<Core>();
+    core->profile=std::make_unique<CallbackProfile>();
+    core->gameName=core->profile->Name();
+    core->antiCheat=core->profile->AntiCheatModules();
+    auto flags=core->profile->OnlineCommandLineFlags();
+    if(!OnlineGuard::Check(core->antiCheat,flags,GetCommandLineW(),
+        [](std::wstring_view n){return GetModuleHandleW(n.data())!=nullptr;}).ok)return VISE_ERR_UNAVAILABLE;
+    int32_t cap=0;
+    if(host->query_capability(host->ctx,{"script_tick",11},&cap)!=VISE_OK||!cap)return VISE_ERR_UNAVAILABLE;
+    cap=0;
+    core->adapterNatives=host->query_capability(host->ctx,{"natives",7},&cap)==VISE_OK&&cap;
+    const auto& catalog=db::Embedded();
+    if(!catalog.Valid())return VISE_ERR_INTERNAL;
+    core->nativeIds=NativeIdIndex(catalog.table);
+    core->boundCount=core->adapterNatives?static_cast<int>(catalog.toName.size()):0;
+    core->adapter=host;
+    core->scheduler.SetBoundary(ResetDispatch);
+    core->host.shviDir=ModsShviDir();
+    core->pluginDir=core->host.shviDir+L"\\plugins";
+    *info={sizeof(*info),1,1,{"ScriptHookVI",12},{"0.8.1.1",7},{"SHVI",4}};
+    auto rc=host->register_tick(host->ctx,HostStep,nullptr,&core->tick);
+    if(rc!=VISE_OK)return rc;
+    g=core.release();
+    LoadPlugins();
+    RecordCount();
+    g_pluginsRun=true;
+    callbackActive=true;
+    return VISE_OK;
+}
+VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host){
+    if(!callbackActive)return;
+    std::lock_guard lock(adapterLock);
+    if(!callbackActive||!g||!host||g->adapter!=host)return;
+    callbackActive=false;g_pluginsRun=false;
+    if(busyTick){pendingStop=true;g->scheduler.KillAll();return;}
+    StopCallbackHost();
+}
+
