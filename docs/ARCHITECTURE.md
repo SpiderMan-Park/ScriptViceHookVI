@@ -7,12 +7,14 @@ flowchart TD
     L[Windows runner mods folder] --> E[DLL entry and startup worker]
     E --> F{Safe mode?}
     F -->|Yes| I[Idle]
-    F -->|No| D{Plugins or hot reload?}
+    F -->|No| D{ASIs, loose assets or hot reload?}
     D -->|No| I
     D -->|Yes| V[Validate host and title]
     V --> P[GTA VI profile]
-    P --> B[Services and pack catalog]
-    B --> M[Manifest planner]
+    P --> B[Optional services]
+    P --> H[Larp loose resources]
+    B -->|Plain plugins| A
+    B -->|Optional dependencies| M[Resolve plugin order]
     M --> A
     P --> G[Readiness and offline guard]
     G --> S[Script scheduler and tick callbacks]
@@ -33,19 +35,20 @@ flowchart TD
 | Plugin planner | Sidecars, compatibility, dependencies, exclusions and load order | [plugin_plan.cpp](../src/core/plugin_plan.cpp) |
 | Services | Session and plugin snapshots, capabilities and name claims | [services.inc](../src/core/services.inc) |
 | Resource service | Read-only pack catalog, provider selection and bounded reads | [resource_service.cpp](../src/core/resource_service.cpp) |
-| Loose files | Validate a staged directory and serve verified ranges by virtual path | [mount_service.cpp](../src/core/mount_service.cpp) |
+| Loose files | Check supported data trees and serve verified ranges by virtual path | [asset_folders.inc](../src/core/asset_folders.inc) and [mount_service.cpp](../src/core/mount_service.cpp) |
+| Game resource loading | Route supported platform files and register new streams on Larp | [game_mount.cpp](../src/core/game_mount.cpp) |
 | Game profile | Build checks, title readiness, native binding, entity references and HUD | [gta6_profile.cpp](../src/games/gta6/gta6_profile.cpp) |
 | Engine | Draw commands, notifications and texture lifetime | [src/engine](../src/engine) |
 | Rendering | DXGI presentation, back buffers, device state and overlay recovery | [overlay_d3d12.cpp](../src/core/overlay_d3d12.cpp) |
 | Public interface | C ABI, optional C++ helpers and declarations for Larp extensions | [sdk/include/shvi](../sdk/include/shvi) |
-| External dependencies | Dear ImGui, its DX12 backend, MinHook and the VISE header | [third_party](../third_party) |
+| External dependencies | Dear ImGui, its DX12 backend, MinHook and MIT-licensed VISE headers and resource components | [third_party](../third_party) |
 
 ## Startup and scheduling
 
-1. `DllMain` checks [runner identity and placement](../src/core/runner_layout.h). The first eligible RC4 copy claims a process-specific marker before creating the worker. Subsequent automatic copies remain inactive. A worker handles title discovery outside the loader lock. See the [runner guide](RUNNERS.md) for supported paths and test scope.
-2. The worker chooses a single plugin folder. A primary `safe_mode.on` flag takes precedence over legacy plugins and stops startup before game callbacks. With no ASIs and no hot-reload flag it stops before installing callbacks. An unsupported profile or a missing required signature also leaves the runtime inactive.
+1. `DllMain` checks [runner identity and placement](../src/core/runner_layout.h). The first eligible copy claims a process-specific marker before creating the worker. Subsequent automatic copies remain inactive. A worker handles title discovery outside the loader lock. See the [runner guide](RUNNERS.md) for supported paths and test scope.
+2. The worker chooses a single plugin folder. A primary `safe_mode.on` flag takes precedence over legacy plugins and stops startup before game callbacks. With no ASIs, loose resources or hot-reload flag it stops before installing callbacks. An unsupported profile or a missing required signature also leaves the runtime inactive.
 3. The [title finder](../src/core/title_finder.cpp) temporarily holds a reference to each inspected module. After discovery the [profile registry](../src/core/profiles.h) requires one matching target architecture, timestamp and image size. The profile checks the native handlers against the embedded catalog. Only Scarlett 1.0.2.1 is registered.
-4. The host indexes optional [data packs](RESOURCES.md) and a [loose-file stage](MOUNT.md), publishes capabilities and evaluates the [plugin plan](MANIFESTS.md) before loading ASIs. Providers must initialize successfully before their dependents. A sidecar disables hot reload for that session.
+4. On Larp, the [loose mod loader](GAME_MOUNT.md) checks supported asset folders independently of ASIs. The host exposes optional [data services](SERVICES.md) and loads plain native ASIs directly. For plugins with [optional metadata](MANIFESTS.md), providers must initialize successfully before their dependents. A sidecar disables hot reload for that session.
 5. The loader can call a plugin's registration entry point before the world is ready. The [offline guard](../src/core/online_guard.cpp) requires 30 consecutive offline observations and the readiness gate must be open before gameplay callbacks run. An unknown mode pauses them. A detected online session or transition stops them for the rest of the process.
 6. Game-side work runs on the script callback path. Rendering consumes a published frame. A presentation callback borrows graphics objects only until it returns. Plugin authors must synchronize state shared between these paths.
 

@@ -9,6 +9,14 @@ target_link_libraries(runtime PUBLIC
     ScriptViceHookVI::sdk shvi_vise mh gui
     shell32 d3d12 dxgi d3dcompiler windowscodecs ole32 user32 gdi32)
 target_compile_options(runtime PRIVATE /W4)
+# Rebuild the catalog on localized toolchains where Ninja misses includes.
+set_property(SOURCE src/core/mount_service.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${PROJECT_SOURCE_DIR}/src/core/asset_folders.inc"
+    "${PROJECT_SOURCE_DIR}/src/core/game_mount_policy.h")
+set_property(SOURCE src/core/game_mount.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${PROJECT_SOURCE_DIR}/src/core/game_mount_policy.h"
+    "${PROJECT_SOURCE_DIR}/src/core/game_mount_session.h")
+target_link_libraries(runtime PRIVATE scarlett_resources)
 source_group(TREE "${PROJECT_SOURCE_DIR}/src" FILES ${runtime_sources})
 
 add_library(ScriptHookVI SHARED src/core/core_main.cpp "${SHVI_RC_FILE}")

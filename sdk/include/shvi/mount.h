@@ -32,7 +32,7 @@ typedef struct shvi_mount_summary_v1 {
     uint32_t game_build;
     uint32_t file_count;
     uint32_t stream_count;
-    uint32_t external_verified; /* External comparisons reported by the staging tool. */
+    uint32_t external_verified; /* External comparisons reported by a staged source. Zero for loose mods. */
     int32_t scan_status;        /* Nonzero means that no file is published. */
     char title_id[64];          /* Empty for a stage without an external title dependency. */
     char detail[160];
@@ -41,7 +41,7 @@ typedef struct shvi_mount_summary_v1 {
 typedef struct shvi_mount_info_v1 {
     uint64_t generation;
     uint64_t bytes;
-    uint32_t owners;           /* Count of distinct pack IDs recorded in the receipt. */
+    uint32_t owners;           /* Number of distinct contributing pack IDs. */
     char path[SHVI_MOUNT_PATH_CAPACITY];
     char sha256[65];           /* Lowercase hex, verified while opening the stage. */
 } shvi_mount_info_v1;

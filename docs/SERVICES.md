@@ -27,6 +27,7 @@ Call this from a gameplay tick. During plugin initialization the session can sti
 | `shvi.resources` v1 | Enumerate packs, resolve a key and read bytes at a given generation | [resources.h](../sdk/include/shvi/resources.h) |
 | `shvi.host` v1 | Drive an explicit offline callback host | [host.h](../sdk/include/shvi/host.h) |
 | `shvi.mount` v1 | Enumerate and read [verified loose files](MOUNT.md) by path | [mount.h](../sdk/include/shvi/mount.h) |
+| `shvi.game_mount` v1 | Check [Larp platform redirects and stream registrations](GAME_MOUNT.md) | [game_mount.h](../sdk/include/shvi/game_mount.h) |
 
 ## Runtime diagnostics
 

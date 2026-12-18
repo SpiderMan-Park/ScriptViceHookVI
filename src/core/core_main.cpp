@@ -7,6 +7,7 @@
 #include "runner_layout.h"
 #include "resource_service.h"
 #include "mount_service.h"
+#include "game_mount.h"
 #include "vise_events.h"
 #include <shvi/services.h>
 #include <shvi/host.h>
@@ -84,6 +85,7 @@ struct HotReload {
 struct Core {
     HostInfo host;
     runner::Family family = runner::Family::None;
+    std::optional<int> earlyStage;
     std::unique_ptr<GameProfile> profile;
     std::unique_ptr<Invoker> invoker;
     FiberScheduler scheduler;
@@ -223,6 +225,7 @@ void ReloadChangedPlugins();  // hot reload, below
 
 void OnTick() {  // game script thread, once per frame
     if (!g || g->guard.Latched()) {
+        if (g && g->earlyStage) game_mount::Block("Offline guard latched.");
         g_pluginsRun.store(false, std::memory_order_release);
         return;
     }
@@ -240,6 +243,7 @@ void OnTick() {  // game script thread, once per frame
     }
     if (!g->guard.Latched()) g->guard.Report(g->profile->QueryMode(*g->invoker));
     if (g->guard.Latched()) {
+        if (g->earlyStage) game_mount::Block("Offline guard latched.");
         g_pluginsRun.store(false, std::memory_order_release);
         g->scheduler.KillAll();
         g->scheduler.Tick();  // reaps the fibers
@@ -249,6 +253,7 @@ void OnTick() {  // game script thread, once per frame
     // Before any plugin code runs this tick: no fiber, tick callback or draw item is in use here.
     if (g->hot.on && GetTickCount64()>=g->hot.nextScanMs) { ReloadChangedPlugins(); RecordCount(); }
     bool open = g->ready.Update(g->profile->GameReady(), g->guard.Allowed());
+    if (g->earlyStage && g->guard.Allowed()) game_mount::Tick(open);
     g_pluginsRun.store(open, std::memory_order_release);
     if (g->ready.Changed())
         SHVI_LOG("game-ready gate %s", open ? "open: plugins run" : "closed: plugins paused");
@@ -1115,7 +1120,7 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy, std:
     const std::string n = Narrow(name);
     std::wstring path = PluginsDir() + L"\\" + name;
     const auto attr=GetFileAttributesW(path.c_str());
-    if(attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))
+    if(attr==INVALID_FILE_ATTRIBUTES || (attr&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_DEVICE))
        || !ValidDir(PluginsDir()) || !ValidDir(g->host.shviDir) || GetModuleHandleW(name.c_str())){
         SHVI_LOG("plugin %s skipped (unavailable, linked or duplicate)",n.c_str());
         r.reason="Unavailable, linked or already loaded";
@@ -1243,6 +1248,29 @@ void LoadPlugins() {
     if (files.empty()) {
         SHVI_LOG("no plugins in %s", Narrow(PluginsDir()).c_str());
         if (g->hot.on) g->hot.watcher.Prime(files);
+        return;
+    }
+    // Normal native plugins need only their ASI. Keep descriptor handling
+    // for opt-in dependencies and the restricted portable test transport.
+    if (!g->portable && !plugins::HasManifests(PluginsDir())) {
+        std::vector<reload::DirEntry> watched;
+        for (size_t i=0;i<files.size();++i) {
+            const auto& file=files[i];
+            auto id=plugins::LegacyId(file.name);
+            const auto duplicate=[&](size_t index){return !_wcsicmp(file.name.c_str(),files[index].name.c_str());};
+            if (id.empty() || (i && duplicate(i-1)) || (i+1<files.size() && duplicate(i+1))) {
+                Reject(file.name,id,"0.0.0","Unsafe or ambiguous ASI name");
+                continue;
+            }
+            std::wstring copy;
+            if (g->hot.on && (copy=CopyPlugin(file.name)).empty()) continue;
+            auto record=LoadPlugin(file.name,copy);
+            record.id=std::move(id);
+            record.version="0.0.0";
+            g->plugins.push_back(std::move(record));
+            if (g->hot.on) watched.push_back(file);
+        }
+        if (g->hot.on) g->hot.watcher.Prime(watched);
         return;
     }
     std::vector<std::wstring> names;
@@ -1373,6 +1401,7 @@ int FinishStart(std::unique_ptr<Core> core, pe::Module exe, ResolveResult rr, st
     }
     SHVI_LOG("signature scan:\n%s", scanLog.c_str());
     if (rr != ResolveResult::Ok) {
+        if (core->earlyStage) game_mount::Block("Game profile could not start.");
         SHVI_LOG("required signatures missing for %s build %u; staying inert", core->gameName.c_str(),
                  core->profile->Build());
         overlay::SetEnabled(false);
@@ -1414,6 +1443,7 @@ int FinishStart(std::unique_ptr<Core> core, pe::Module exe, ResolveResult rr, st
         SHVI_LOG("tick hook failed; staying inert");
         overlay::SetEnabled(false);
         g->guard.Latch("tick hook failed");
+        if (g->earlyStage) game_mount::Block("Title tick unavailable.");
         return SHVI_E_UNSUPPORTED;
     }
     input::Install();  // ABI 1.11 input_block; the hooks pass everything through until a plugin asks
@@ -1492,6 +1522,18 @@ int Start(HostInfo hostIn, StartKind kind) {
         return SHVI_E_BLOCKED;
     }
 
+    // Start only after the exact title and offline preflight pass, before
+    // graphics setup can delay the first platform request. No plugin runs here.
+    if (kind == StartKind::ModsFolder && core->family == runner::Family::Larp) {
+        core->earlyStage = game_mount::Start(host.shviDir,selected->build,reinterpret_cast<uintptr_t>(host.exe));
+        if (core->earlyStage && *core->earlyStage!=SHVI_OK &&
+            reload::ListDir(core->pluginDir,L".asi").empty() &&
+            GetFileAttributesW((host.shviDir+L"\\hot_reload.on").c_str())==INVALID_FILE_ATTRIBUTES) {
+            SHVI_LOG("No ASI plugins or usable loose mods, no game hooks installed.");
+            return SHVI_E_NOT_READY;
+        }
+    }
+
     // T7.1 overlay: generic DXGI hooks, in before the host creates its swap chain when we can.
     // A failure is logged and the hook runs on without drawing.
     // shvi\overlay.off: no DXGI hooks at all (to tell the overlay's effects apart from the host's).
@@ -1506,6 +1548,7 @@ int Start(HostInfo hostIn, StartKind kind) {
 
     auto exe = pe::Module::FromLoaded(host.exe);
     if (!exe) {
+        if (core->earlyStage) game_mount::Block("Title unavailable.");
         overlay::SetEnabled(false);
         return SHVI_E_UNSUPPORTED;
     }
@@ -1605,8 +1648,10 @@ int FindTitleInModsFolder(HostInfo* out) {
         SHVI_LOG("Safe mode: remove safe_mode.on and restart to enable plugins. No game hooks installed.");
         return SHVI_E_BLOCKED;
     }
-    if(reload::ListDir(plugins,L".asi").empty()&&GetFileAttributesW((shviDir+L"\\hot_reload.on").c_str())==INVALID_FILE_ATTRIBUTES) {
-        SHVI_LOG("No ASI plugins. Ready for the next start; no game hooks installed.");
+    if(reload::ListDir(plugins,L".asi").empty() &&
+       !(autoPlacement.family==runner::Family::Larp && mount::HasAssets(shviDir)) &&
+       GetFileAttributesW((shviDir+L"\\hot_reload.on").c_str())==INVALID_FILE_ATTRIBUTES) {
+        SHVI_LOG("No ASI plugins or loose mods, no game hooks installed.");
         return SHVI_E_NOT_READY;
     }
     // A runner such as larp maps the title without the Windows loader, so no module shows it; it
@@ -1696,6 +1741,7 @@ int StartFromModsFolder() {
 DWORD WINAPI StartPinned(LPVOID arg) {
     DWORD rc=static_cast<DWORD>(SHVI_E_FAILED);
     try{rc=static_cast<DWORD>(StartFromModsFolder());}catch(...){SHVI_LOG("Runner startup failed");}
+    if (rc != SHVI_OK) game_mount::Block("Runner startup failed.");
     FreeLibraryAndExitThread(static_cast<HMODULE>(arg),rc);
 }
 

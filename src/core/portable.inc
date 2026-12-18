@@ -54,6 +54,7 @@ extern "C" __declspec(dllexport) const void* shvi_query_service(const char* name
     if (service==SHVI_RUNTIME_SERVICE) return &runtimeServices;
     if (service==SHVI_RESOURCES_SERVICE) return resources::Api();
     if (service==SHVI_MOUNT_SERVICE) return mount::Api();
+    if (service==SHVI_GAME_MOUNT_SERVICE) return game_mount::Api();
     if (service==SHVI_HOST_SERVICE) return &hostService;
     return nullptr;
 }

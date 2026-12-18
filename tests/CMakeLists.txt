@@ -104,6 +104,18 @@ add_executable(shutdown shutdown.cpp)
 target_include_directories(shutdown PRIVATE "${shvi_test_sdk}" "${PROJECT_BINARY_DIR}/generated")
 target_link_libraries(shutdown PRIVATE shvi_vise)
 add_dependencies(shutdown mixed)
+set(plain_root "${CMAKE_CURRENT_BINARY_DIR}/plain/$<CONFIG>")
+add_library(plain_asi MODULE plain.cpp)
+target_link_libraries(plain_asi PRIVATE ScriptHookVI)
+set_target_properties(plain_asi PROPERTIES PREFIX "" SUFFIX ".asi" OUTPUT_NAME plain
+    RUNTIME_OUTPUT_DIRECTORY "${plain_root}/ScriptHookVI/plugins"
+    LIBRARY_OUTPUT_DIRECTORY "${plain_root}/ScriptHookVI/plugins")
+add_dependencies(shutdown plain_asi)
+add_test(NAME stage_plain COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    $<TARGET_FILE:ScriptHookVI> "${plain_root}/ScriptHookVI.dll")
+add_test(NAME direct_asi COMMAND shutdown "${plain_root}/ScriptHookVI.dll" plain)
+set_tests_properties(stage_plain PROPERTIES FIXTURES_SETUP plain_import TIMEOUT 30)
+set_tests_properties(direct_asi PROPERTIES FIXTURES_REQUIRED plain_import TIMEOUT 30)
 add_test(NAME stage_mixed COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     $<TARGET_FILE:ScriptHookVI> "${shvi_test_stage}/ScriptHookVI.dll")
 add_test(NAME mixed_shutdown COMMAND shutdown "${shvi_test_stage}/ScriptHookVI.dll")
@@ -134,6 +146,13 @@ add_executable(resource_service_tests resource_service.cpp)
 target_link_libraries(resource_service_tests PRIVATE runtime)
 add_test(NAME resource_packs COMMAND resource_service_tests)
 add_executable(mount_service_tests mount_service.cpp)
+add_executable(game_mount_tests game_mount.cpp)
+target_link_libraries(game_mount_tests PRIVATE runtime scarlett_resources)
+add_test(NAME game_mount_off COMMAND game_mount_tests)
+add_test(NAME loose_mods COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/loose_mods.py" $<TARGET_FILE:ScriptHookVI>
+    --router $<TARGET_FILE:game_mount_tests> --scratch "${PROJECT_BINARY_DIR}")
+set_tests_properties(loose_mods PROPERTIES TIMEOUT 90)
 target_link_libraries(mount_service_tests PRIVATE runtime)
 add_test(NAME mount_service COMMAND mount_service_tests)
 set_tests_properties(mount_service PROPERTIES TIMEOUT 90)

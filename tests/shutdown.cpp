@@ -75,13 +75,36 @@ struct Trial {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    REQUIRE(argc == 2);
+    REQUIRE(argc == 2 || argc == 3);
     auto dll = LoadLibraryExW(argv[1], nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
     REQUIRE(dll);
     auto init = reinterpret_cast<vise_plugin_entry_fn>(GetProcAddress(dll, "vise_plugin_init"));
     auto count = reinterpret_cast<int (*)()>(GetProcAddress(dll, "getPluginCount"));
     auto quit = reinterpret_cast<vise_plugin_shutdown_fn>(GetProcAddress(dll, "vise_plugin_shutdown"));
     REQUIRE(init && count && quit);
+    if (argc==3) {
+        REQUIRE(std::wstring_view(argv[2])==L"plain");
+        for (int round=0;round<2;++round) {
+            Trial t;
+            t.setup();
+            vise_plugin_info_v1 info{};
+            REQUIRE(init(&t.host,&info)==VISE_OK && count()==1 && t.tick);
+            auto asi=GetModuleHandleW(L"plain.asi");
+            REQUIRE(asi && !GetProcAddress(asi,"shvi_plugin_load") && !GetProcAddress(asi,"vise_plugin_init"));
+            REQUIRE(!GetModuleHandleW(L"vise_core.dll") && !GetModuleHandleW(L"vise-vfs.asi"));
+            auto runs=reinterpret_cast<unsigned (*)()>(GetProcAddress(asi,"sample_runs"));
+            REQUIRE(runs && runs()==0);
+            for (unsigned i=1;i<=300;++i) {
+                t.tick(nullptr,.016);
+                REQUIRE(runs()==i);
+            }
+            quit(&t.host);
+            REQUIRE(t.unregistered==1 && count()==0 && !GetModuleHandleW(L"plain.asi"));
+        }
+        REQUIRE(FreeLibrary(dll));
+        std::puts("PASS plain.asi: direct imports, 2 x 300 ticks, clean unload, no companion files or external VISE modules");
+        return 0;
+    }
     for (int i = 0; i < 16; ++i) {
         Trial t;
         t.shutdown = quit;

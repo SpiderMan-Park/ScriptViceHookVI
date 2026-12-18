@@ -1,5 +1,9 @@
 # Read-only loose files
 
+For the independent Windows build, [drop loose assets directly](GAME_MOUNT.md).
+The staged workflow below remains available to plugins that use it explicitly.
+An assets folder takes precedence for game routing. Leave it absent when testing this older example.
+
 Use `shvi.mount` v1 to read staged character, vehicle or map data by virtual path. The service is built into the single runtime DLL and requires no external VFS for its own reads. Only plugins and hosts that call this API see the files. The game still needs a separate resource integration to consume them. The service does not intercept file operations, merge game tables, patch title data or replace VISE-VFS.
 
 ## Try the included example

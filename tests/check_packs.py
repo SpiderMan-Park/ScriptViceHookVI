@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sdk/tools"))
 import packs
 import mount
+import legacy_game_mount as game_mount
 
 
 def put(path, value):
@@ -125,11 +126,11 @@ class Packs(unittest.TestCase):
         put(folder / "hello.txt", name.encode("ascii"))
         return folder
 
-    def add_kit(self, name="sailor", table=b"table", overlay=True):
+    def add_kit(self, name="sailor", table=b"table", overlay=True, platform="platform/packs/data.zmt"):
         folder = self.src / name
         manifest = character(name, "kit")
         bodies = {f"stream/{name}.zkit": b"model", f"stream/{name}+hi.zdd": b"mesh",
-                  "platform/packs/data.zmt": table}
+                  platform: table}
         manifest["files"] = {k: checksum(v) for k, v in bodies.items()}
         for path, body in bodies.items():
             put(folder / "content" / path, body)
@@ -142,6 +143,50 @@ class Packs(unittest.TestCase):
         put(folder / "manifest.json", manifest)
         put(folder / "kit.json", {"schema": 1, "base": "player_lucia"})
         return folder
+
+    def test_game_mount_review(self):
+        folder = self.add_kit(platform="platform/packs/base/data/metapeds.zmt")
+        file = folder / "overlay/manifest.json"
+        doc = json.loads(file.read_bytes())
+        doc["files"][0]["path"] = "packs.rpf"
+        put(file, doc)
+        view = self.root / "view"
+        put(view / "packs.rpf", b"hello!")
+        self.loose("--out", self.dest, "--title-view", view, mode="duet")
+        checksum_expected = checksum((self.dest / "receipt.json").read_bytes())
+        args = self.dest, self.src, view
+        checked = dict(matched=True, gameBuild=packs.BUILD)
+        with patch.object(game_mount, "profile", return_value=checked):
+            report = game_mount.review(*args)
+            self.assertNotIn("reviewed_profile", report)
+            self.assertEqual((report["platform"], report["stream"], report["live_verified"]), (1,2,False))
+            self.assertEqual(game_mount.review(*args, checksum_expected)["reviewed_profile"],
+                             [checksum_expected,"demo-title",1])
+            with self.assertRaisesRegex(ValueError, "receipt SHA-256"):
+                game_mount.review(*args, "0"*64)
+            put(view / "packs.rpf", b"wrong!")
+            with self.assertRaisesRegex(ValueError, "external title digest"):
+                game_mount.review(*args)
+            put(view / "packs.rpf", b"hello!")
+            put(self.dest / "Mount/stream/sailor.zkit", b"wrong")
+            with self.assertRaisesRegex(ValueError, "stage mismatch"):
+                game_mount.review(*args)
+        with patch.object(game_mount, "profile", return_value=dict(matched=False)):
+            with self.assertRaisesRegex(ValueError, "unsupported title"):
+                game_mount.review(*args)
+
+    def test_game_mount_reject_unrelated_platform_table(self):
+        folder = self.add_kit()
+        file = folder / "overlay/manifest.json"
+        doc = json.loads(file.read_bytes())
+        doc["files"][0]["path"] = "packs.rpf"
+        put(file, doc)
+        view = self.root / "view"
+        put(view / "packs.rpf", b"hello!")
+        self.loose("--out", self.dest, "--title-view", view, mode="duet")
+        with patch.object(game_mount, "profile", return_value=dict(matched=True,gameBuild=packs.BUILD)):
+            with self.assertRaisesRegex(ValueError, "unsupported character path"):
+                game_mount.review(self.dest,self.src,view)
 
     def test_native_round_trip(self):
         self.add("zulu", priority=4)

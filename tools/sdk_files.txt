@@ -84,6 +84,7 @@ sdk/examples/native/packs/demo/pack.json
 sdk/examples/native/packs/demo/title.txt
 sdk/examples/native/stage/demo/message.txt
 sdk/examples/native/stage/demo/pack.json
+sdk/include/shvi/game_mount.h
 sdk/include/shvi/host.h
 sdk/include/shvi/larp.h
 sdk/include/shvi/mount.h

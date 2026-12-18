@@ -1,5 +1,40 @@
 # Validation and scope
 
+## Standalone GameMount.4 offline tests
+
+The Windows x64 candidate `2.0.0-rc.4.gamemount.4` has SHA-256 `ee0cc16d927d92f1c3679f4b6125f3d53386ac59d87248b0f5e005bd1fe3016d`. It was built without any editor source or external VISE runtime. The embedded source compiled in a separate, empty build tree. Both builds passed the source verifier for 151 embedded files. Their PE hashes differ.
+
+* All 41 CTest cases passed, along with two Lua and two C# tests. The core suite passed ten consecutive runs after its input test was corrected to check current key state independently of earlier key presses. A nested symlink fixture was skipped because the account lacked Windows privilege 1314. Hard-link refusal was exercised separately.
+* The plain ASI test paired the actual DLL with one test ASI containing only direct script imports. A mock callback clock drove two independent runs of 300 ticks. Each tick resumed the script once. Both runs unloaded cleanly without a JSON sidecar, editor or VISE runtime module.
+* The portable test loaded the same DLL in a private folder and read every asset back by path. The 46 raw sample files totaled 27,844,968 bytes. All SHA-256 values matched. No editor data, recipes or title files accompanied the resources.
+* The offline backend simulation observed 7 table redirects and 39 stream registrations. Adding a compatible mod, a conflicting table, a duplicate stream and a damaged mod resulted in 7 redirects and 40 registrations. Only the valid addition contributed a new file.
+* A separate run shared one table across 300 synthetic mod folders with 300 unique stream names. Stream-only, table-only, empty, bad-build and all-invalid cases were also exercised.
+
+GameMount.4 has no live title or F8 result. In particular, the prior title-aware editor acceptance below does not transfer to a raw folder. The [current loader](GAME_MOUNT.md) leaves title-specific validation to each mod.
+
+## Private game mount acceptance on December 18, 2026
+
+**Passed for the Michael kit in offline story mode.** The DUET test owner ran DUET 2.2.6 with LarpCity 1.3.1 (Windows x64, Series S configuration), Scarlett 1.0.2.1 and the prepared `michael_132e` title view. Two independent cold starts used the same `2.0.0-rc.4.gamemount.2` DLL. These results apply only to the private builds below. The public RC4 release has a separate offline record.
+
+| Run | Candidate | Platform redirects | New stream registrations | SHVI and DUET alerts | GPU region read events | Exit |
+| --- | --- | --- | --- | --- | --- | --- |
+| `run01` | `gamemount.1` | 7/7 | 39/39 | 0 | 1 | 0 |
+| `run02` | `gamemount.2` | 7/7 | 39/39 | 0 | 0 | 0 |
+| `run03` | `gamemount.2` | 7/7 | 39/39 | 0 | 0 | 0 |
+
+All three module reports showed SHVI and the DUET loader and core without an external VISE Core or VISE-VFS runtime module. The [integrated resource backend](GAME_MOUNT.md) includes MIT-licensed code from VISE. Each mounted name matched the receipt and all 46 staged file hashes matched. Every session reported `READY` with zero mount failures.
+
+In each F8 sequence the player wore Jason's original 46 pieces, switched to Michael's 45, retained the same 45 on reopening the editor and returned to the original 46. All 12 player and preview comparisons had zero differences. The original and restored item IDs matched within each run. Both Michael snapshots per run matched the RC3 reference. Player freeze cleared on both closes in each run.
+
+The test owner reported no first-chance exceptions or Larp rendering errors on either candidate 2 run. Candidate 1 logged one Larp GPU memory read error in `shadow.rs`, also observed with an earlier build. The cause remains undetermined. The native pause menu was not visually checked.
+
+| DLL | SHA-256 |
+| --- | --- |
+| `gamemount.1` | `043f5db01c8ee03df77d8a1c03141496ebcc2c1ca504cfe7f25768ed41cc4d34` |
+| `gamemount.2` | `1ddb46e32cad5eab1202285e875520de7bb6801699d69bb02eacfbbbae56a936` |
+
+The test owner retained per-run runtime logs, module lists, mounted paths and outfit comparisons. Only the results are included here.
+
 ## 2.0.0-rc.4 offline verification
 
 The Windows x64 build passed 38 CTest cases, two Lua tests and two C# tests. Windows denied permission to create a file symlink (error 1314), so that subcase was skipped. No game was launched. Live gameplay on [the four runners](RUNNERS.md) remains unverified. Scarlett 1.0.2.1 is still the only supported game build.

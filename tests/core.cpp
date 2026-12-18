@@ -942,10 +942,11 @@ TEST(input_block_lapses_when_ticks_stop) {
     CHECK(!s.Blocks(input::kBlockKeyboard, t + 70'002) && s.Pending() == 0);
 }
 
-// The real hooks in this process: no keys or pads to press here, so only that they go in and that
-// callers still get answers with a block on and off.
+// Read-only checks. The low bit of GetAsyncKeyState records earlier presses
+// on this desktop and can change between calls, even when the key is up.
 TEST(input_block_hooks_install_and_pass_through) {
     using StateFn = DWORD(WINAPI*)(DWORD, void*);
+    const auto initialDown=GetAsyncKeyState(VK_F24) & 0x8000;
     CHECK(input::Install() == input::kBlockAll);
     CHECK(input::Install() == input::Supported());  // once only
     auto key = reinterpret_cast<const std::uint8_t*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState"));
@@ -958,7 +959,8 @@ TEST(input_block_hooks_install_and_pass_through) {
     DWORD rc = pad ? pad(0, st) : 1;
     CHECK(rc == ERROR_SUCCESS || rc == ERROR_DEVICE_NOT_CONNECTED);
     input::State().Clear();
-    CHECK(GetAsyncKeyState(VK_F24) == 0);
+    CHECK(!input::State().Blocks(input::kBlockKeyboard,GetTickCount64()));
+    CHECK((GetAsyncKeyState(VK_F24) & 0x8000) == initialDown);
 }
 
 // ------------------------------------------------------------------ denylist

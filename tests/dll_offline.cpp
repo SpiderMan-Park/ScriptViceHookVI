@@ -8,6 +8,8 @@
 #endif
 #include <windows.h>
 #include <shvi/shvi.h>
+#include <shvi/services.h>
+#include <shvi/game_mount.h>
 #include "build_version.h"
 #include <string_view>
 #include <bit>
@@ -202,6 +204,15 @@ bool checkExports(HMODULE dll) {
 }
 
 bool verify(HMODULE dll) {
+    const auto query = std::bit_cast<shvi_query_service_fn>(GetProcAddress(dll,"shvi_query_service"));
+    CHECK(query && !query(SHVI_GAME_MOUNT_SERVICE,2));
+    const auto* gm = static_cast<const shvi_game_mount_v1*>(query(SHVI_GAME_MOUNT_SERVICE,1));
+    CHECK(gm && gm->size==sizeof(*gm) && gm->abi_major==1 && gm->abi_minor==0);
+    CHECK(gm->summary && gm->summary(nullptr)==SHVI_E_INVALID_ARG);
+    shvi_game_mount_summary_v1 status{};
+    CHECK(gm->summary(&status)==SHVI_OK && status.size==sizeof(status));
+    CHECK(status.state==SHVI_GAME_MOUNT_OFF && !status.platform_hits && !status.stream_registered);
+    CHECK(!GetModuleHandleW(L"vise_core.dll") && !GetModuleHandleW(L"vise-vfs.asi"));
     const auto getApi = std::bit_cast<GetApi>(GetProcAddress(dll, "shvi_get_api"));
     CHECK(getApi != nullptr);
     CHECK(getApi(0) == nullptr);

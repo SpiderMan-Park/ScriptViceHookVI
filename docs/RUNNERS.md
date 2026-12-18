@@ -1,6 +1,6 @@
 # Windows runners and the session check
 
-RC4 recognizes four Windows x64 runner families. Coverage so far consists of isolated process launches and simulated sessions. A runner must support native DLL mods, enable them and actually load `ScriptHookVI.dll`. Only Scarlett 1.0.2.1 (build `1794606036`) has a title profile. The runtime retains the offline guard and requires 30 consecutive offline observations before gameplay callbacks can run.
+GameMount.4 recognizes four Windows x64 runner families for ASI loading. The [loose mod directory](GAME_MOUNT.md) currently works only with Larp. This build was tested with isolated processes and simulated sessions. A runner must support native DLL mods, enable them and actually load `ScriptHookVI.dll`. Only Scarlett 1.0.2.1 (build `1794606036`) has a title profile. The runtime retains the offline guard and requires 30 consecutive offline observations before gameplay callbacks can run.
 
 ## Choose one directory
 
@@ -15,11 +15,11 @@ With the runner closed, place a single `ScriptHookVI.dll` in one of its native m
 
 Use absolute drive paths. Both module paths must fit in 1,023 characters. Windows or the runner can impose shorter limits. Network shares, relative paths and a junction at the selected mods directory are unsupported. The extra directory for VODKA is the directory itself. Darner and VIctory home variables designate its parent. Forks can have different loading policies.
 
-The first eligible RC4 copy loaded in a process owns startup, including idle and safe mode. Other copies do not merge their plugins, flags or logs. Older runtimes and other frameworks do not share this protection. Keep a single copy and one owner per plugin. `ScriptHookVI\safe_mode.on` in that installation stops automatic startup before title discovery. A legacy `shvi\plugins` tree is selected only if it has ASIs and the primary tree has none.
+The first eligible copy loaded in a process owns startup, including idle and safe mode. Other copies do not merge their plugins, flags or logs. Older runtimes and other frameworks do not share this protection. Keep a single copy and one owner per plugin. `ScriptHookVI\safe_mode.on` in that installation stops automatic startup before title discovery. A legacy `shvi\plugins` tree is selected only if it has ASIs and the primary tree has none.
 
 ## Check one session
 
-1. Use the RC4 runtime and SDK together. Copy `SessionProbe.asi` and `SessionProbe.shvi.json` from `diagnostics` into the active plugins directory. If the archive has only sources, [build the examples](../sdk/examples/native/README.md). Keep other plugins out of this check.
+1. Use matching runtime and SDK versions. Copy `SessionProbe.asi` and `SessionProbe.shvi.json` from `diagnostics` into the active plugins directory. If the archive has only sources, [build the examples](../sdk/examples/native/README.md). Keep other plugins out of this check.
 2. Enter offline story mode and play unpaused for at least 120 active ticks. The probe has no UI, hotkeys or save commands.
 3. Read `ScriptHookVI\shvi.log` or `shvi\shvi.log` in the selected directory. Confirm the runtime version, host, layout and each milestone below. Logs can contain local paths. Share only the relevant lines.
 4. Close the runner and move the diagnostic pair out of the plugins directory when finished. Its manifest disables hot reload for that run.

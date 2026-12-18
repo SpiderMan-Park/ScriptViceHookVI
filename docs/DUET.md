@@ -1,5 +1,7 @@
 # DUET compatibility
 
+This guide describes an optional editor and its older integration. The independent runtime has no editor dependency. For [loose resources](GAME_MOUNT.md), the editor must check its own title data and package integrity. The runtime reports an empty title ID and zero external title checks. A successful preflight does not confirm that a specific editor version supports this mode.
+
 ## Installation preflight
 
 Use the [offline checker](../sdk/tools/duet.py) to check an existing installation before troubleshooting an editor that will not start. Run it in the extracted SDK directory with Python 3.10 or later. Pass the local Larp root containing `bin`. No game session, elevated prompt or network access is needed.

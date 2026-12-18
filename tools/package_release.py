@@ -23,7 +23,7 @@ def sdk_files(folder: Path, bridges: bool = False, probe: bool = False) -> dict[
                   "third_party/vise/LICENSE", "third_party/vise/include/vise.h"])
     names.extend(f"docs/{doc}.md" for doc in (
         "PLUGINS", "SERVICES", "RESOURCES", "MANIFESTS", "SCRIPTING", "CHECKER", "PACKS", "DUET",
-        "SURVEY", "MOUNT", "VISE", "THIRD_PARTY_TESTS", "RUNNERS"))
+        "SURVEY", "MOUNT", "GAME_MOUNT", "VISE", "THIRD_PARTY_TESTS", "RUNNERS"))
     result = {name: ROOT / name for name in names}
     result["tests/public_plugin.cpp"] = ROOT / "tests/public_plugin.cpp"
     result["README.md"] = ROOT / "docs/SDK.md"

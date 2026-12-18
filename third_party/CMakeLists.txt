@@ -17,3 +17,9 @@ target_compile_definitions(gui PUBLIC IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS IMGU
 
 add_library(shvi_vise INTERFACE)
 target_include_directories(shvi_vise SYSTEM INTERFACE vise/include)
+
+# Game-specific resource adapter only. Do not build the VISE host or plugin.
+add_library(scarlett_resources STATIC
+    scarlett_resources/fidevice_hook.cpp
+    scarlett_resources/stream_hook.cpp)
+target_include_directories(scarlett_resources SYSTEM PUBLIC scarlett_resources)

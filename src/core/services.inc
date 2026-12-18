@@ -30,7 +30,10 @@ static void PrepareServices() {
     }
     if (resources::Start(g->host.shviDir, build) == SHVI_OK) caps.emplace_back("resources");
     else SHVI_LOG("packs: service unavailable. Check the packs directory.");
-    const auto status=mount::Start(g->host.shviDir,build);
+    // Explicit portable hosts may inspect a local drop without starting any game adapter.
+    const bool inspect=g->portable && mount::HasAssets(g->host.shviDir);
+    const auto status=g->earlyStage ? *g->earlyStage :
+        inspect ? mount::StartAssets(g->host.shviDir,build) : mount::Start(g->host.shviDir,build);
     if (status==SHVI_OK) caps.emplace_back("mount");
     if (status!=SHVI_MOUNT_E_NOT_FOUND) {
         shvi_mount_summary_v1 stage{};

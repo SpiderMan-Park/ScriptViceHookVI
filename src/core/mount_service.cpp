@@ -1,6 +1,8 @@
 // Read-only, explicitly queried mount for an offline host. No system file redirection.
 #include "mount_service.h"
+#include "game_mount_policy.h"
 #include "json.h"
+#include "log.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -8,6 +10,8 @@
 #include <array>
 #include <charconv>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -228,6 +232,7 @@ struct Algorithm {
 struct File {
     Info info{};
     Stamp stamp{};
+    std::string source;
     std::vector<Digest> chunks;
 };
 
@@ -237,6 +242,8 @@ struct Catalog {
     Stamp receipt{};
     std::unique_ptr<Algorithm> algorithm;
     std::vector<File> files;
+    std::vector<Handle> pins;
+    bool loose = false;
 };
 
 void Fields(const Value& object, std::initializer_list<View> fields) {
@@ -330,25 +337,61 @@ auto Lower(Files& files, View name) {
     });
 }
 
-void Verify(const Algorithm& algorithm, File& f, const std::wstring& path, std::vector<unsigned char>& buffer) {
+bool MatchesDigest(const Digest& digest, View expected) {
+    constexpr char hex[] = "0123456789abcdef";
+    if (expected.size() != 2 * digest.size()) return false;
+    for (size_t i = 0; i < digest.size(); ++i)
+        if (hex[digest[i] >> 4] != expected[2*i] || hex[digest[i] & 15] != expected[2*i+1]) return false;
+    return true;
+}
+
+Handle Verify(Catalog& c, File& f, const std::wstring& path, std::vector<unsigned char>& buffer) {
+    const auto& algorithm = *c.algorithm;
     Require(f.chunks.empty(), SHVI_MOUNT_E_RECEIPT, "Duplicate path.");
     Handle data = Open(path, false, &f.stamp);
+    if (c.loose) {
+        Require(f.stamp.bytes >= 16 && f.stamp.bytes <= game_mount::modBudget - c.summary.total_bytes,
+                SHVI_MOUNT_E_LIMIT, "Short resource or mod exceeds 1 GiB.");
+        f.info.bytes = f.stamp.bytes;
+        c.summary.total_bytes += f.info.bytes;
+        const auto utf8 = std::filesystem::path(path.substr(4)).u8string();
+        Require(utf8.size() <= game_mount::sourceLimit, SHVI_MOUNT_E_LIMIT, "Local path exceeds 250 UTF-8 bytes.");
+        f.source.assign(reinterpret_cast<const char*>(utf8.data()),utf8.size());
+    }
     Require(f.stamp.bytes == f.info.bytes, SHVI_MOUNT_E_INTEGRITY, "Staged file size mismatch.");
     Sha whole(algorithm.handle);
     f.chunks.reserve(static_cast<size_t>((f.stamp.bytes + chunkBytes - 1) / chunkBytes));
     for (uint64_t left = f.stamp.bytes; left; ) {
         const auto count = static_cast<DWORD>((std::min)(left, uint64_t{chunkBytes}));
         ReadExact(data.value, buffer.data(), count);
+        if (c.loose && f.chunks.empty()) {
+            const View key(f.info.path);
+            if (key.starts_with("stream/")) {
+                const uint32_t type = key.ends_with(".zkit") ? 0x1f03 : key.ends_with(".zdd") ? 0x1fb1 :
+                                      key.ends_with(".zfid") ? 0x1f0b : 0x1f6a;
+                Require(!std::memcmp(buffer.data(),"RSC8",4) && !std::memcmp(buffer.data()+4,&type,4),
+                        SHVI_MOUNT_E_INTEGRITY,"Wrong Scarlett resource signature or type.");
+            } else {
+                const auto size=(uint32_t{buffer[4]}<<24) | (uint32_t{buffer[5]}<<16) |
+                                (uint32_t{buffer[6]}<<8) | buffer[7];
+                Require(!std::memcmp(buffer.data(),"PSIN",4) && size>=16 && size<=f.stamp.bytes,
+                        SHVI_MOUNT_E_INTEGRITY,"Invalid PSIN signature or section length.");
+            }
+        }
         whole.Update(buffer.data(), count);
         f.chunks.push_back(algorithm.Hash(buffer.data(), count));
         left -= count;
     }
     Require(Inspect(data.value, false) == f.stamp, SHVI_MOUNT_E_STALE, "File changed while verifying.");
-    const Digest digest = whole.Finish();
-    constexpr char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < digest.size(); ++i)
-        Require(hex[digest[i] >> 4] == f.info.sha256[2 * i] && hex[digest[i] & 15] == f.info.sha256[2 * i + 1],
-                SHVI_MOUNT_E_INTEGRITY, "Staged file digest mismatch.");
+    const auto digest=whole.Finish();
+    if (c.loose) {
+        constexpr char hex[]="0123456789abcdef";
+        for (size_t i=0;i<digest.size();++i) {
+            f.info.sha256[2*i]=hex[digest[i]>>4];
+            f.info.sha256[2*i+1]=hex[digest[i]&15];
+        }
+    } else Require(MatchesDigest(digest, f.info.sha256), SHVI_MOUNT_E_INTEGRITY, "Staged file digest mismatch.");
+    return data;
 }
 
 struct Search {
@@ -356,8 +399,7 @@ struct Search {
     ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
 };
 
-// Walk exactly the receipt tree. An undeclared file, directory, mixed-case
-// alias or link rejects the entire stage. Never descend on an unknown prefix.
+// Receipt stages require exact case. Never descend on an unknown prefix.
 void InspectTree(Catalog& c, const std::wstring& directory, const std::string& prefix,
                  std::vector<unsigned char>& buffer) {
     WIN32_FIND_DATAW item{};
@@ -377,15 +419,18 @@ void InspectTree(Catalog& c, const std::wstring& directory, const std::string& p
         if (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             key.push_back('/');
             auto it = Lower(c.files, key);
-            Require(it != c.files.end() && View(it->info.path).starts_with(key),
-                    SHVI_MOUNT_E_RECEIPT, "Unexpected Mount directory.");
-            const auto pinned = Open(path, true);
+            if (it==c.files.end() || !View(it->info.path).starts_with(key))
+                throw Failure{SHVI_MOUNT_E_RECEIPT,"Unexpected directory: "+key};
+            auto pinned = Open(path, true);
             InspectTree(c, path, key, buffer);
+            if (!c.pins.empty()) c.pins.push_back(std::move(pinned));
         } else {
             auto it = Lower(c.files, key);
-            Require(it != c.files.end() && key == it->info.path, SHVI_MOUNT_E_RECEIPT, "Unexpected Mount file.");
+            if (it==c.files.end() || key!=it->info.path)
+                throw Failure{SHVI_MOUNT_E_RECEIPT,"Unexpected file: "+key};
             try {
-                Verify(*c.algorithm, *it, path, buffer);
+                auto verified = Verify(c, *it, path, buffer);
+                if (!c.pins.empty()) c.pins.push_back(std::move(verified));
             } catch (Failure& error) {
                 error.detail += " " + key;
                 throw;
@@ -409,11 +454,12 @@ Handle OpenReceipt(const Directory& root, Stamp& stamp) {
 void Scan(Catalog& c) {
     Require(c.summary.game_build != 0, SHVI_MOUNT_E_BUILD, "Missing host build.");
     Directory root(c.root);
-    const auto file = OpenReceipt(root, c.receipt);
+    auto file = OpenReceipt(root, c.receipt);
     Require(c.receipt.bytes <= receiptLimit, SHVI_MOUNT_E_LIMIT, "Receipt exceeds 8 MiB.");
     Receipt(c.receipt.bytes != 0);
     std::string bytes(static_cast<size_t>(c.receipt.bytes), '\0');
     ReadExact(file.value, bytes.data(), static_cast<DWORD>(bytes.size()));
+    c.algorithm = std::make_unique<Algorithm>();
     ParseReceipt(c, bytes);
     try {
         root.Descend(L"Mount");
@@ -421,7 +467,6 @@ void Scan(Catalog& c) {
         if (error.code != SHVI_MOUNT_E_NOT_FOUND) throw;
         throw Failure{SHVI_MOUNT_E_RECEIPT, "Receipt requires a matching Mount directory."};
     }
-    c.algorithm = std::make_unique<Algorithm>();
     std::vector<unsigned char> buffer(chunkBytes);
     InspectTree(c, root.path, "", buffer);
     for (const auto& f : c.files)
@@ -429,6 +474,8 @@ void Scan(Catalog& c) {
     Require(Inspect(file.value, false) == c.receipt, SHVI_MOUNT_E_STALE, "Receipt changed during scan.");
     strcpy_s(c.summary.detail, "Verified loose files.");
 }
+
+#include "asset_folders.inc"
 
 // Admission control keeps shutdown bounded by the in-flight reads. No read
 // shares a file pointer with another reader, including reads of the same key.
@@ -498,20 +545,29 @@ void CheckStamp(const Stamp& actual, const Stamp& expected) {
 void ReadRange(const Catalog& c, const File& f, uint64_t offset, void* destination, uint32_t capacity,
                uint32_t* written) {
     Require(offset <= f.info.bytes, SHVI_E_INVALID_ARG, "Offset after EOF.");
-    Directory root(c.root);
     Stamp now{};
-    auto receipt = Open(root.path + L"\\receipt.json", false, &now);
-    CheckStamp(now, c.receipt);
-    root.Descend(L"Mount");
-    View path = f.info.path;
-    while (true) {
-        const auto slash = path.find('/');
-        if (slash == View::npos) break;
-        const auto component = path.substr(0, slash);
-        root.Descend(std::wstring(component.begin(), component.end()));
-        path.remove_prefix(slash + 1);
-    }
-    auto file = Open(root.path + L"\\" + std::wstring(path.begin(), path.end()), false, &now);
+    std::optional<Handle> receipt;
+    std::optional<Directory> parents;
+    auto openSource = [&]() -> Handle {
+        if (c.loose) {
+            // The complete ancestor chain stays pinned in this generation.
+            return Open(L"\\\\?\\" + std::filesystem::path(std::u8string(f.source.begin(),f.source.end())).wstring(),false,&now);
+        }
+        auto& root=parents.emplace(c.root);
+        receipt.emplace(Open(root.path + L"\\receipt.json", false, &now));
+        CheckStamp(now, c.receipt);
+        root.Descend(L"Mount");
+        View path = f.info.path;
+        while (true) {
+            const auto slash = path.find('/');
+            if (slash == View::npos) break;
+            const auto component = path.substr(0, slash);
+            root.Descend(std::wstring(component.begin(), component.end()));
+            path.remove_prefix(slash + 1);
+        }
+        return Open(root.path + L"\\" + std::wstring(path.begin(), path.end()), false, &now);
+    };
+    auto file = openSource();
     CheckStamp(now, f.stamp);
     const auto bytes = (std::min)(f.info.bytes - offset, uint64_t{capacity});
     if (!bytes) return;
@@ -528,7 +584,7 @@ void ReadRange(const Catalog& c, const File& f, uint64_t offset, void* destinati
         Require(hash == f.chunks[at / chunkBytes], SHVI_MOUNT_E_STALE, "Changed payload bytes.");
     }
     CheckStamp(Inspect(file.value, false), f.stamp);
-    CheckStamp(Inspect(receipt.value, false), c.receipt);
+    if (receipt) CheckStamp(Inspect(receipt->value, false), c.receipt);
     std::memcpy(destination, buffer.data() + (offset - begin), static_cast<size_t>(bytes));
     *written = static_cast<uint32_t>(bytes);
 }
@@ -553,9 +609,9 @@ int Read(const char* path, uint64_t expected, uint64_t offset, void* destination
 
 constexpr shvi_mount_v1 api{sizeof(shvi_mount_v1), SHVI_MOUNT_ABI_MAJOR, SHVI_MOUNT_ABI_MINOR,
                             SummaryOf, Entry, Find, Read};
-} // namespace
 
-int Start(const std::wstring& shviDir, std::uint32_t build) noexcept {
+template<class Scanner>
+int Publish(const std::wstring& shviDir, std::uint32_t build, Scanner scan) noexcept {
     try {
         std::lock_guard session(lifecycle);
         if (current) return SHVI_E_NOT_READY;
@@ -564,7 +620,7 @@ int Start(const std::wstring& shviDir, std::uint32_t build) noexcept {
         next->summary.generation = ++generation;
         next->summary.game_build = build;
         try {
-            Scan(*next);
+            scan(*next);
         } catch (const Failure& error) {
             // Expose only the failure. No path from a partially verified tree may survive.
             next = std::make_unique<Catalog>();
@@ -581,6 +637,31 @@ int Start(const std::wstring& shviDir, std::uint32_t build) noexcept {
     } catch (...) {
         return SHVI_E_FAILED;
     }
+}
+
+} // namespace
+
+int Start(const std::wstring& root, std::uint32_t build) noexcept {
+    return Publish(root,build,Scan);
+}
+bool HasAssets(const std::wstring& root) noexcept {
+    try {
+        const auto attributes=GetFileAttributesW((root+L"\\assets").c_str());
+        return attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_DIRECTORY) &&
+               !(attributes&FILE_ATTRIBUTE_REPARSE_POINT);
+    } catch (...) { return false; }
+}
+int StartAssets(const std::wstring& root, std::uint32_t build) noexcept {
+    return Publish(root,build,ScanAssets);
+}
+std::string SourcePath(uint64_t expected, uint32_t index) {
+    std::string result;
+    Access([&](const Catalog& c) {
+        if (c.loose && c.summary.generation==expected && index<c.files.size())
+            result=c.files[index].source;
+        return SHVI_OK;
+    });
+    return result;
 }
 
 void Stop() noexcept {
