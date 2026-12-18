@@ -4,41 +4,39 @@
 
 ScriptViceHookVI loads `.asi` mods for **GTA VI offline story mode** on Windows x64. Install your mods separately. The runtime has no built-in trainer or menu.
 
-## RC4 source preview
-
-The main branch targets **2.0.0-rc.4**. The downloads below still contain RC3 for Larp.
-
-- RC4 recognizes [native mod directories](docs/RUNNERS.md) for Larp, VODKA, Darner and VIctory. The first eligible RC4 copy owns automatic startup. Plugins can [select a runner](docs/MANIFESTS.md#build-and-runner-variants) while retaining the SHVI 1.18 ABI.
-- The log records the first and 120th completed gameplay ticks. The optional [SessionProbe](sdk/examples/native/README.md#check-an-offline-session) checks script resumption and clock progress. The [SDK checker](docs/CHECKER.md#check-a-runner) accepts `--runner`.
-- [RC4 tests](docs/VALIDATION.md) use isolated Windows fixtures and a simulated game profile. Live gameplay on all four runners remains unverified. Only Scarlett 1.0.2.1 is recognized.
-
-## Download RC3
+## Download RC4
 
 | For | Download | Contents |
 | --- | --- | --- |
-| **Players** | [ScriptViceHookVI-Runtime.zip](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.3/ScriptViceHookVI-Runtime.zip) | Just `ScriptHookVI.dll`. Start here to install mods. |
-| **Mod authors** | [ScriptViceHookVI-SDK.zip](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.3/ScriptViceHookVI-SDK.zip) | SHVI 1.18 headers, x64 import library, NativeDB, six C++ examples, prebuilt Lua and C# bridges, and offline tools. |
+| **Players** | [ScriptViceHookVI-Runtime.zip](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.4/ScriptViceHookVI-Runtime.zip) | Just `ScriptHookVI.dll`. Start here to install mods. |
+| **Mod authors** | [ScriptViceHookVI-SDK.zip](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/download/v2.0.0-rc.4/ScriptViceHookVI-SDK.zip) | SHVI 1.18 headers, x64 import library, NativeDB, seven C++ examples, Lua and C# bridges, the optional SessionProbe plugin and offline tools. |
 
-[2.0.0-rc.3 prerelease notes and SHA-256 checksums](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.3) · [Installation](#install-or-upgrade) · [Test results](docs/VALIDATION.md)
+[2.0.0-rc.4 prerelease notes and SHA-256 checksums](https://github.com/SpiderMan-Park/ScriptViceHookVI/releases/tag/v2.0.0-rc.4) · [Installation](#install-or-upgrade) · [Test results](docs/VALIDATION.md)
 
-**Compatibility** · Scarlett 1.0.2.1 (build `1794606036`) is the only supported game build. GTA V ASIs are incompatible. Only install trusted plugins because each ASI runs native code inside Larp.
+**Game version** · RC4 recognizes only **Scarlett 1.0.2.1** (build `1794606036`). This version identifies the game executable `game_scarlett_master.exe`. Each Windows runner has its own version number. GTA V ASIs are incompatible.
 
-## RC3 highlights
+## What's new in RC4
 
-- **Plugin selection.** The loader uses [manifests](docs/MANIFESTS.md) to select a plugin variant for the current build, check dependencies and log conflicts. The [SDK checker](docs/CHECKER.md) can detect the build from your Larp configuration (`--larp`) or the game executable (`--title`) without launching the game.
+- **Windows runners.** RC4 recognizes [native mod directories](docs/RUNNERS.md#choose-one-directory) for Larp, VODKA, Darner and VIctory. Only the first eligible RC4 copy starts automatically in each process.
+- **Plugin selection.** The loader checks [runner requirements](docs/MANIFESTS.md#build-and-runner-variants) before checking for duplicate plugin IDs. Authors can ship variants with one ID and check them offline with [`inspect --runner`](docs/CHECKER.md#check-a-runner).
+- **Session diagnostics.** The log records the first and 120th completed gameplay ticks. The optional [SessionProbe](docs/RUNNERS.md#check-one-session) in the SDK checks that scripts resume and the game clock advances.
+
+**Test coverage** · RC4 passed 38 offline tests and four scripting tests. One file symlink subtest was skipped due to Windows permissions. The [tests](docs/VALIDATION.md) used isolated processes and simulated game sessions. Live gameplay remains unverified on all four runners.
+
+## Other features
+
+- **Dependencies and conflicts.** The loader uses [manifests](docs/MANIFESTS.md) to select a plugin variant for the current build, check dependencies and log conflicts. The [SDK checker](docs/CHECKER.md) can detect the build from your Larp configuration (`--larp`) or the game executable (`--title`) without launching the game.
 - **Lua and C# scripts.** Each [optional bridge](docs/SCRIPTING.md) runs up to 16 scripts with delayed callbacks, entity counts and on-screen notifications. If a script fails at startup or during a tick, the bridge disables that script and logs its name.
 - **VISE plugins.** The [VISE 1.4 guest subset](docs/VISE.md) supports cross-plugin events, cooperative scripts, HUD drawing and key callbacks. Enable a compatible guest with `"api": "vise"` in its manifest. Use only one host per plugin.
 - **Resource packs.** The [pack tools](docs/PACKS.md) check dependencies, conflicts and SHA-256 hashes. Plugins can read staged character, vehicle and map files through [`shvi.mount`](docs/MOUNT.md). The game still needs a separate loader such as VISE-VFS to see those files.
 - **DUET.** The [DUET checker](docs/DUET.md) flags missing files, duplicate loaders and character pack conflicts. The loader and host check passed in isolation. Opening the editor with F8 and switching characters in game remain unverified.
 
-**Offline testing** · RC3 passed 31 tests plus four scripting tests. The portable host completed 180 start/stop cycles in 15 minutes. [Three public VISE examples](docs/THIRD_PARTY_TESTS.md) passed in 13 combinations of sample and SDK version across ABI 1.0–1.4. RC3 has not been tested in a live game session.
-
 ## Install or upgrade
 
-1. Close Larp. If upgrading, back up the existing DLL outside `mods`. Keep your plugins and settings.
-2. Extract `ScriptHookVI.dll` from the runtime ZIP to `Larp/mods`. The `mods` and `bin` folders sit next to each other.
-3. Put compatible x64 ASIs and their supplied files in `Larp/mods/ScriptHookVI/plugins`. Create the folder if needed.
-4. Start offline story mode. Check `Larp/mods/ScriptHookVI/shvi.log` for the runtime version and the result for each plugin.
+1. Close your runner. Choose **one** [native mod directory](docs/RUNNERS.md#choose-one-directory) and make sure the runner allows native DLL mods. The example below uses `Larp/mods`.
+2. Back up your old DLL outside that directory. Extract `ScriptHookVI.dll` from the player ZIP into the selected directory. Keep your plugins and settings.
+3. Inside the same directory, place trusted x64 ASIs and their files in `ScriptHookVI/plugins`. Create the folder if needed. Each ASI executes native code in the runner.
+4. Start offline story mode. Check `ScriptHookVI/shvi.log` for the detected runner, runtime version and plugin results.
 
 ```text
 Larp/
@@ -58,15 +56,15 @@ For a mod that requires a script bridge, follow the [bridge installation guide](
 
 ## If a mod prevents startup
 
-- **Skip all plugins.** Close Larp and create an empty file named `safe_mode.on` inside `Larp/mods/ScriptHookVI`. Check that Windows did not append `.txt`. On restart, ScriptViceHookVI skips its plugins and game hooks. Rename the file to `safe_mode.off` to resume on the following start.
-- **Disable one plugin.** For `Compass.asi`, set `"enabled": false` in the adjacent `Compass.shvi.json`, keeping the other settings. If the file does not exist, create it with `{"enabled": false}`. Restart Larp.
+- **Skip all plugins.** Close your runner and create an empty file named `safe_mode.on` inside `ScriptHookVI`. Check that Windows did not append `.txt`. On restart, ScriptViceHookVI skips its plugins and game hooks. Rename the file to `safe_mode.off` to resume on the following start.
+- **Disable one plugin.** For `Compass.asi`, set `"enabled": false` in the adjacent `Compass.shvi.json`, keeping the other settings. If the file does not exist, create it with `{"enabled": false}`. Restart your runner.
 - **Find a missing dependency.** Check the first relevant `skipped` entry in the log. The [manifest guide](docs/MANIFESTS.md) explains version checks, provider order and conflicts. Restart after changes. A manifest in the plugins folder disables hot reload.
 
 ## Develop a mod
 
 Follow the [SDK guide](docs/SDK.md) to build `Hello.asi`. It writes one line to the log on the first gameplay tick. The [C++ examples](sdk/examples/native) also include [MountReader](sdk/examples/native/MountReader.cpp) for verified file reads and [VisePulse](sdk/examples/native/VisePulse.cpp) for deferred events.
 
-- The [plugin guide](docs/PLUGINS.md) covers native calls, entities, input and rendering. RC3 preserves the SHVI 1.18 C ABI.
+- The [plugin guide](docs/PLUGINS.md) covers native calls, entities, input and rendering. RC4 preserves the SHVI 1.18 C ABI.
 - [Optional services](docs/SERVICES.md) expose host capabilities, plugin diagnostics and shared key claims. [Read-only data packs](docs/RESOURCES.md) let plugins share named files.
 - The [compatibility survey](docs/SURVEY.md) lists static inspection results for 32 ASIs. A matching entry point alone cannot establish that a mod runs in game.
 
