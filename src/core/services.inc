@@ -11,11 +11,17 @@ static bool HasCapability(std::string_view name) {
     return g && std::find(g->capabilities.begin(), g->capabilities.end(), name) != g->capabilities.end();
 }
 
+static const char* SessionHost() noexcept {
+    return g->portable ? "portable" : g->adapter ? "vise" : runner::Name(g->family);
+}
+
 static void PrepareServices() {
     const auto build = ApiGameBuild();
     auto& caps = g->capabilities;
     caps = {"script_tick", "diagnostics", "claims"};
-    caps.emplace_back(g->portable ? "host.portable" : g->adapter ? "host.vise" : "host.larp");
+    caps.emplace_back(std::string("host.") + SessionHost());
+    if (!g->adapter && !g->portable && g->family != runner::Family::None)
+        caps.emplace_back("host.integrated");
     if (g->boundCount > 0) caps.emplace_back("natives");
     if (!g->adapter) {
         caps.emplace_back("keyboard");
@@ -58,7 +64,7 @@ static int ReadSession(shvi_session_v1* out) {
     out->accepted = g->accepted.load();
     out->rejected = g->rejected.load();
     out->natives = g->guard.Latched() ? 0 : g->boundCount;
-    strcpy_s(out->host, g->portable ? "portable" : g->adapter ? "vise" : "larp");
+    strcpy_s(out->host, SessionHost());
     strcpy_s(out->profile, g->adapter ? "callback" : g->profileId.c_str());
     out->state = g->guard.Latched() ? SHVI_SESSION_BLOCKED :
         g_pluginsRun.load() ? SHVI_SESSION_ACTIVE : out->ticks ? SHVI_SESSION_PAUSED : SHVI_SESSION_LOADING;

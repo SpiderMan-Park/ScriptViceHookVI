@@ -32,7 +32,7 @@ Call this from a gameplay tick. During plugin initialization the session can sti
 
 - `session(&record)` copies the runtime version, host, profile, build, ticks, accepted and rejected plugin counts and native count. States are idle, loading, active, paused and blocked. A blocked session cannot resume gameplay callbacks.
 - `plugin(index, &record)` enumerates the published results from index zero. Inspect the file, ID, version, result and reason. The host returns `SHVI_E_INVALID_ARG` for an out-of-range index and `SHVI_E_NOT_READY` outside a session. A snapshot can change between calls.
-- `has("script_tick")` returns a Boolean. Use exact lowercase names. The common capabilities are `script_tick`, `diagnostics` and `claims`. One of `host.larp`, `host.vise` or `host.portable` identifies the current host. Check `natives` and `resources` separately. Only the Larp path can offer `keyboard`, `entities` or `present` here. Availability cannot guarantee a particular native, a live entity, a rendered frame or a matching [pack](RESOURCES.md).
+- `has("script_tick")` returns a Boolean. Use exact lowercase names. The common capabilities are `script_tick`, `diagnostics` and `claims`. Integrated sessions supply `host.integrated` and one of `host.larp`, `host.vodka`, `host.darner` or `host.victory`. Callback hosts advertise `host.vise` or `host.portable`. The `session.host` field contains the specific name without `host.`. Check `natives` and `resources` separately. Only integrated sessions offer `keyboard`, `entities` or `present` here. Availability cannot guarantee a particular native, a live entity, a rendered frame or a matching [pack](RESOURCES.md).
 
 ## Cooperating on input
 
@@ -42,9 +42,9 @@ Use 1 to 95 characters from lowercase ASCII letters, digits, dots, underscores a
 
 ## Host choices
 
-**Larp** discovers a compiled title profile. The runtime validates the build and catalog before activating the integrated game features. A host identifier or build number supplied by a plugin cannot change the detected profile.
+**[Windows runners](RUNNERS.md)** use a compiled title profile. The runtime validates the build and catalog before activating the integrated game features. A host identifier or build number supplied by a plugin cannot change the detected profile.
 
-**Cooperative host** is for a test application or a host you control. Load the DLL outside the Larp auto-start location and query `shvi.host`. Call all three functions on one dedicated thread outside the loader lock.
+**Cooperative host** is for a test application or a host you control. Load the DLL outside any automatic startup location and query `shvi.host`. Call all three functions on one dedicated thread outside the loader lock.
 
 1. Call `start(nonzeroBuildKey)`. Only plugins explicitly requiring `"capabilities": ["host.portable"]` in their sidecar are eligible. The key selects compatible plugins and packs. This host provides no game discovery, native invocation or rendering.
 2. Call `tick(mode, ready)` with the actual host state. Gameplay requires 30 consecutive offline observations and `ready == 1`. Unknown mode pauses callbacks and resets the streak. A transition or online report blocks the session for the remainder of the process. Treat `SHVI_E_NOT_READY` as a skipped tick.

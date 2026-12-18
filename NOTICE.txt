@@ -1,5 +1,5 @@
-ScriptViceHookVI 2.0.0-rc.3 | December 17, 2026
-ScriptViceHookVI for Larp. Offline use only. Provided without warranty.
+ScriptViceHookVI 2.0.0-rc.4 | December 18, 2026
+ScriptViceHookVI for Windows x64. Offline use only. Provided without warranty.
 https://github.com/SpiderMan-Park/ScriptViceHookVI
 
 ScriptHook VI code included in the runtime
@@ -14,7 +14,8 @@ This source edition unifies version reporting, separates dependencies from the S
 and makes the offline build and regression suite self-contained.
 Version 2 adds optional plugin manifests, read-only resource packs, a portable
 callback host, service discovery, an opt-in VISE guest adapter and diagnostics.
-RC3 adds build-specific plugin selection and VISE 1.2 guest queries and overlay callbacks.
+RC3 adds build-specific plugin selection and VISE 1.4 guest support.
+RC4 adds Windows runner profiles, session milestones and an optional SDK check.
 No executable is extracted. No game binaries, trainer, console or sample mods are bundled.
 
 GTA VI NativeDB from the ScriptHook VI contributors, 1794606036 native_table_full.json

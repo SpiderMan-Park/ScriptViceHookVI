@@ -1,9 +1,10 @@
-// Single-file offline story runtime for Larp. Adapted 2026-12-17 from ScriptHook VI 0.8.1.
+// Single-file offline story runtime for Windows. Adapted 2026-12-17 from ScriptHook VI 0.8.1.
 // Loads one private directory only. No proxy, out-of-process helper, console or trainer.
 #include "builtin.h"
 #include "build_version.h"
 #include "plugin_plan.h"
 #include "profiles.h"
+#include "runner_layout.h"
 #include "resource_service.h"
 #include "mount_service.h"
 #include "vise_events.h"
@@ -82,6 +83,7 @@ struct HotReload {
 
 struct Core {
     HostInfo host;
+    runner::Family family = runner::Family::None;
     std::unique_ptr<GameProfile> profile;
     std::unique_ptr<Invoker> invoker;
     FiberScheduler scheduler;
@@ -126,6 +128,8 @@ struct Core {
 };
 Core* g = nullptr;
 static std::atomic<bool> autoStartScheduled{false};
+// Set once before creating the startup thread. Never infer a runner from a plugin.
+static runner::Placement autoPlacement{};
 thread_local bool t_inTickCallback = false;  // natives allowed, WAIT not
 // Plugin code runs one piece at a time (shvi.h): the tick (fibers, tick callbacks, the console) and each script
 // point hold this while they run. Script points run on whichever thread runs the game script that called their
@@ -256,7 +260,7 @@ void OnTick() {  // game script thread, once per frame
         input::State().Clear();
         return;
     }
-    ++g->frameNo;
+    const auto frame = ++g->frameNo;
     g->scriptTid=GetCurrentThreadId();
     g->notesShown=false;
     t_inTickCallback = true;
@@ -277,6 +281,15 @@ void OnTick() {  // game script thread, once per frame
     toast::Default().Draw(draw::List());  // after every plugin's items: notifications sit on top
     draw::FinishTick(true);
     input::State().Publish(GetTickCount64());  // what plugins asked this tick holds until the next one
+    // A successful registration says nothing about active story ticks. Report
+    // only completed ticks, without treating overlay availability as drawing.
+    if (frame == 1 || frame == 120) {
+        const auto status = overlay::GetStatus();
+        SHVI_LOG("story tick completed: host=%s profile=%s build=%u ticks=%u accepted=%d rejected=%u natives=%d drawn=%llu",
+                 runner::Name(g->family), g->profileId.c_str(), g->profile->Build(), frame,
+                 g->accepted.load(), g->rejected.load(), g->boundCount,
+                 static_cast<unsigned long long>(status.frames));
+    }
 }
 
 // ------------------------------------------------------------------ C ABI
@@ -1434,6 +1447,7 @@ std::wstring ParentDir(const std::wstring& path) {
 int Start(HostInfo hostIn, StartKind kind) {
     const bool hosted = kind == StartKind::Hosted;
     auto core = std::make_unique<Core>();
+    if (kind == StartKind::ModsFolder) core->family = autoPlacement.family;
     core->host = std::move(hostIn);
     HostInfo& host = core->host;
 
@@ -1517,21 +1531,18 @@ bool AnyProfileMatches(const std::wstring& exePath) {
 
 std::wstring CoreDir() {
     HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&CoreDir), &self);
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetModuleFileNameW(self, buf, static_cast<DWORD>(std::size(buf)));
-    std::wstring path(buf, n);
-    auto slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&CoreDir), &self)) return {};
+    wchar_t buf[runner::kPathCapacity];
+    DWORD n = GetModuleFileNameW(self, buf, runner::kPathCapacity);
+    if (!n || n >= runner::kPathCapacity) return {};
+    return std::wstring(runner::Parent({buf, n}));
 }
 
-// Set when shvi_core_start, victory_on_title_mapped or the mods-folder thread has taken the one
-// start of this process.
+// The automatic worker shares session ownership with explicit callback hosts.
 std::atomic<bool> g_startClaimed{false};
 
-// shvi_core_start, victory_on_title_mapped and the mods-folder thread share one start per process.
-// Nothing may wait for a long time inside it: the other caller would block behind the wait.
+// Keep the title discovery wait outside the once-only initialization section.
 int StartOnce(int (*start)(const void*), const void* arg) {
     static std::once_flag once;
     static int rc = SHVI_E_NOT_READY;
@@ -1542,8 +1553,16 @@ int StartOnce(int (*start)(const void*), const void* arg) {
     return rc;
 }
 
-title::GameImageRule ModsFolderImageRule() {
-    return {{"game_scarlett_master.pdb"}, {L"larp-image-"}, 64u << 20};
+title::GameImageRule ModsFolderImageRule(runner::Family family) {
+    title::GameImageRule rule{{"game_scarlett_master.pdb"}, {}, 64u << 20};
+    switch (family) {
+    case runner::Family::Larp: rule.namePrefixes = {L"larp-image-"}; break;
+    case runner::Family::Vodka: rule.namePrefixes = {L"larp-image-", L"vodka-image-"}; break;
+    case runner::Family::Darner: rule.namePrefixes = {L"darner-image-"}; break;
+    case runner::Family::Victory: rule.namePrefixes = {L"victory-image-"}; break;
+    default: rule.pdbNames.clear(); break;
+    }
+    return rule;
 }
 
 static bool SafeMode(const std::wstring& path) {
@@ -1554,19 +1573,15 @@ static bool SafeMode(const std::wstring& path) {
 }
 // A safety flag in the primary directory takes precedence over legacy plugins.
 std::wstring ModsShviDir() {
-    auto root=CoreDir(), own=root+L"\\ScriptHookVI", upstream=root+L"\\shvi";
+    const auto root=CoreDir();
+    if(root.empty() || !ValidDir(root)) return {};
+    auto own=root+L"\\ScriptHookVI", upstream=root+L"\\shvi";
     if(SafeMode(own))return own;
     auto hasFiles=[](const std::wstring& dir){
         auto p=dir+L"\\plugins";
         return ValidDir(dir)&&ValidDir(p)&&!reload::ListDir(p,L".asi").empty();
     };
     return !hasFiles(own)&&hasFiles(upstream)?upstream:own;
-}
-std::wstring TitlePathFor(const title::LoadedImage& img, const std::optional<title::TitleFile>& arg) {
-    if (arg) return arg->path;
-    std::wstring fromPdb = title::ExeNameFromPdb(img.pdbPath);
-    if(_wcsnicmp(img.name.c_str(), L"larp-image-",11)==0)return L"game_scarlett_master.exe";
-    return fromPdb.empty() ? img.name : fromPdb;
 }
 
 // Waits until the layer has the title in memory. Runs outside StartOnce on our own thread, and
@@ -1577,6 +1592,7 @@ int FindTitleInModsFolder(HostInfo* out) {
     constexpr DWORD kTimeoutMs = 10 * 60 * 1000;
     if (g_startClaimed.load(std::memory_order_acquire)) return SHVI_E_NOT_READY;
     std::wstring shviDir = ModsShviDir();
+    if (shviDir.empty()) return SHVI_E_BLOCKED;
     CreateDirectoryW(shviDir.c_str(), nullptr);
     if(!ValidDir(shviDir))return SHVI_E_BLOCKED;
     auto plugins=shviDir+L"\\plugins";
@@ -1584,15 +1600,11 @@ int FindTitleInModsFolder(HostInfo* out) {
     if(!ValidDir(plugins))return SHVI_E_BLOCKED;
     log::Init(shviDir + L"\\shvi.log");
     SHVI_LOG("ScriptViceHookVI %s",build::version);
+    SHVI_LOG("runner: host=%s layout=%s", runner::Name(autoPlacement.family), runner::Name(autoPlacement.location));
     if(SafeMode(shviDir)) {
         SHVI_LOG("Safe mode: remove safe_mode.on and restart to enable plugins. No game hooks installed.");
         return SHVI_E_BLOCKED;
     }
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    SHVI_LOG("ScriptHook VI core, ABI %d.%d. Loaded from a mods folder by %s; waiting for the title image",
-             SHVI_ABI_MAJOR, SHVI_ABI_MINOR, Narrow(std::wstring(buf, n)).c_str());
-
     if(reload::ListDir(plugins,L".asi").empty()&&GetFileAttributesW((shviDir+L"\\hot_reload.on").c_str())==INVALID_FILE_ATTRIBUTES) {
         SHVI_LOG("No ASI plugins. Ready for the next start; no game hooks installed.");
         return SHVI_E_NOT_READY;
@@ -1604,7 +1616,8 @@ int FindTitleInModsFolder(HostInfo* out) {
         if (!AnyProfileMatches(arg)) continue;
         if ((file = title::ReadTitleFile(arg))) break;
     }
-    const title::GameImageRule rule = ModsFolderImageRule();
+    SHVI_LOG("ScriptHook VI core, ABI %d.%d. Waiting for the title image", SHVI_ABI_MAJOR, SHVI_ABI_MINOR);
+    const title::GameImageRule rule = ModsFolderImageRule(autoPlacement.family);
     std::uintptr_t base = 0, seen = 0;
     std::wstring path;
     DWORD waited = 0, seenAt = 0;
@@ -1620,14 +1633,17 @@ int FindTitleInModsFolder(HostInfo* out) {
                 seenAt = waited;
             } else if (waited - seenAt >= kSettleMs) {
                 base = seen;
-                path = TitlePathFor(*img, file);
+                // The rule recognizes only Scarlett candidates. Start still
+                // checks the exact machine, build, image size and catalog.
+                path = file ? file->path : L"game_scarlett_master.exe";
                 SHVI_LOG("title image: module %s at %p, %u MB, PDB %s", Narrow(img->name).c_str(),
                          reinterpret_cast<void*>(base), img->sizeOfImage >> 20,
                          img->pdbPath.empty() ? "(none)" : img->pdbPath.c_str());
                 break;
             }
-        } else if (file) {
-            base = title::FindRunningTitle(*file);
+        } else {
+            seen = 0;  // A reappearing module must settle again, even at the same base.
+            base = file ? title::FindRunningTitle(*file) : 0;
             if (base) {
                 path = file->path;
                 SHVI_LOG("title %s mapped by the runner at %p with imports bound", Narrow(path).c_str(),
@@ -1638,8 +1654,7 @@ int FindTitleInModsFolder(HostInfo* out) {
         Sleep(kPollMs);
     }
     if (!base) {
-        SHVI_LOG("no title image (a module naming game_scarlett_master.pdb, or larp-image-*, "
-                 "of 64 MB or more) after %lu s; staying inert", waited / 1000);
+        SHVI_LOG("no title image for %s after %lu s; staying inert", runner::Name(autoPlacement.family), waited / 1000);
         return SHVI_E_UNSUPPORTED;
     }
     SHVI_LOG("title found after %lu ms; starting as %s", waited, Narrow(path).c_str());
@@ -1648,40 +1663,39 @@ int FindTitleInModsFolder(HostInfo* out) {
     return SHVI_OK;
 }
 
-DWORD WINAPI ModsFolderThread(LPVOID) {
-    // Layers keep their mods loaded, but a FreeLibrary must never pull this code from under us.
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       reinterpret_cast<LPCWSTR>(&ModsFolderThread), &self);
-    HostInfo host;
-    if (FindTitleInModsFolder(&host) != SHVI_OK) return 0;
-    // On a lost race StartOnce hands back the winner's result.
-    return static_cast<DWORD>(StartOnce(
-        [](const void* p) { return Start(*static_cast<const HostInfo*>(p), StartKind::ModsFolder); }, &host));
+// Claim the first eligible DLL in loader order, before any workers can race.
+// No waits. Kernel objects are local to the session and keyed by process ID.
+HANDLE ClaimAutomaticStart() noexcept {
+    wchar_t key[80]{};
+    swprintf_s(key, L"Local\\ScriptViceHookVI.Auto.%lu", GetCurrentProcessId());
+    SetLastError(ERROR_SUCCESS);
+    HANDLE session = CreateMutexW(nullptr, FALSE, key);
+    if (session && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(session);
+        return nullptr;
+    }
+    return session;
 }
 
-// Automatic initialization is deliberately limited to this specific host's mods directory.
-bool LoadedFromModsFolder(HINSTANCE self) {
-    wchar_t dll[1024]{},exe[1024]{};
-    auto n=GetModuleFileNameW(self,dll,1024);
-    DWORD m=1024;
-    if(!QueryFullProcessImageNameW(GetCurrentProcess(),0,exe,&m))m=GetModuleFileNameW(nullptr,exe,1024);
-    if(!n||!m||n>=1024||m>=1024)return false;
-    auto file=wcsrchr(dll,L'\\'),process=wcsrchr(exe,L'\\');
-    if(!file||!process||_wcsicmp(process+1,L"larp.exe")||_wcsicmp(file+1,L"ScriptHookVI.dll"))return false;
-    *file=0;*process=0;
-    auto mods=wcsrchr(dll,L'\\');
-    if(!mods||_wcsicmp(mods+1,L"mods"))return false;
-    *mods=0;
-    if(!_wcsicmp(dll,exe))return true;
-    auto bin=wcsrchr(exe,L'\\');
-    if(!bin||_wcsicmp(bin+1,L"bin"))return false;
-    *bin=0;
-    return !_wcsicmp(dll,exe);
+int StartFromModsFolder() {
+    // The winning image stays loaded even in safe mode. A later copy must
+    // never override that decision.
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&StartFromModsFolder), &self)) {
+        return SHVI_E_FAILED;
+    }
+    HostInfo host;
+    const int status = FindTitleInModsFolder(&host);
+    if (status != SHVI_OK) return status;
+    // On a lost race StartOnce hands back the winner's result.
+    return StartOnce(
+        [](const void* p) { return Start(*static_cast<const HostInfo*>(p), StartKind::ModsFolder); }, &host);
 }
+
 DWORD WINAPI StartPinned(LPVOID arg) {
     DWORD rc=static_cast<DWORD>(SHVI_E_FAILED);
-    try{rc=ModsFolderThread(nullptr);}catch(...){SHVI_LOG("Larp startup failed");}
+    try{rc=static_cast<DWORD>(StartFromModsFolder());}catch(...){SHVI_LOG("Runner startup failed");}
     FreeLibraryAndExitThread(static_cast<HMODULE>(arg),rc);
 }
 
@@ -1714,12 +1728,24 @@ extern "C" __declspec(dllexport) const shvi_api* shvi_get_api(std::uint32_t abiM
 // Mods-folder start: a layer that loads every DLL in its mods folder calls nothing of ours, so
 // a thread waits for the title. Never wait here, under the loader lock.
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH && shvi::LoadedFromModsFolder(inst)) {
-        HMODULE hold=nullptr;
-        if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(inst),&hold))return FALSE;
+    if (reason == DLL_PROCESS_ATTACH) {
+        shvi::autoPlacement = shvi::runner::Detect(inst);
+        if (!shvi::autoPlacement) return TRUE;
         shvi::autoStartScheduled=true;
+        // An extra copy may neither start a worker nor accept a callback host.
+        // Keep one process-lifetime marker with the pinned automatic runtime.
+        HANDLE session = shvi::ClaimAutomaticStart();
+        if (!session) return TRUE;
+        HMODULE hold=nullptr;
+        if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(inst),&hold)) {
+            CloseHandle(session);
+            return FALSE;
+        }
         HANDLE thread=CreateThread(nullptr,0,&shvi::StartPinned,hold,0,nullptr);
-        if(!thread)return FALSE;
+        if(!thread) {
+            CloseHandle(session);
+            return FALSE;
+        }
         CloseHandle(thread);
     }
     return TRUE;

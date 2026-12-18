@@ -76,6 +76,7 @@ src/core/profiles.h
 src/core/registration.inc
 src/core/resource_service.cpp
 src/core/resource_service.h
+src/core/runner_layout.h
 src/core/scope.cpp
 src/core/services.inc
 src/core/sha256.h

@@ -31,6 +31,7 @@
 #include "engine/draw.h"
 #include "engine/notify.h"
 #include "core/host_info.h"
+#include "core/runner_layout.h"
 #include "core/hot_reload.h"
 #include "core/input_block.h"
 #include "core/title_finder.h"
@@ -2502,6 +2503,30 @@ TEST(script_call_resolves_on_victory_rewritten_image) {
 }
 
 // ------------------------------------------------------------------ hosted start under VIctory (T7.1)
+TEST(native_mod_layout_requires_exact_paths) {
+    using shvi::runner::Match;
+    const auto exe = LR"(C:\Games\bin\larp.exe)";
+    const auto dll = LR"(C:\Games\mods\ScriptHookVI.dll)";
+    CHECK(Match(exe, dll));
+    CHECK(Match(exe, LR"(c:\games\BIN\mods\SCRIPThookVI.dll)"));
+    CHECK(!Match(exe, LR"(C:\Games2\mods\ScriptHookVI.dll)"));
+    CHECK(!Match(exe, LR"(C:\Games\bin\..\mods\ScriptHookVI.dll)"));
+    CHECK(!Match(exe, LR"(C:\Games\mods\ScriptHookVI.dll:stream)"));
+    CHECK(!Match(exe, LR"(C:\Games\mods\ScriptHookVI.dll )"));
+    CHECK(!Match(LR"(C:\Games\bin\larp-launcher.exe)", dll));
+    CHECK(!Match(LR"(\\server\share\larp.exe)", LR"(\\server\share\mods\ScriptHookVI.dll)"));
+    CHECK(!Match(LR"(.\larp.exe)", LR"(.\mods\ScriptHookVI.dll)"));
+    CHECK(!Match(LR"(C:\Games\bin\darner.exe)", LR"(C:\Users\Local\darner\mods\ScriptHookVI.dll)",
+                 LR"(C:\Users\Local)", L"\\"));
+    CHECK(!Match(LR"(C:\Games\bin\darner.exe)", LR"(C:\Users\Local\darner\mods\ScriptHookVI.dll)",
+                 LR"(C:\Users\Local)", std::wstring(1040, L'x')));
+    CHECK(!Match(exe, LR"(C:\Games\mods\plugins\ScriptHookVI.dll)"));
+    const auto root = std::wstring(L"C:\\") + std::wstring(180, L'a') + L"\\" +
+                      std::wstring(180, L'b') + L"\\" + std::wstring(180, L'c');
+    CHECK(Match(root + L"\\larp.exe", root + L"\\mods\\ScriptHookVI.dll"));
+    CHECK(!Match(root + root.substr(2) + L"\\larp.exe", root + root.substr(2) + L"\\mods\\ScriptHookVI.dll"));
+}
+
 TEST(host_info_from_title_splits_path) {
     HMODULE self = GetModuleHandleW(nullptr);
     HostInfo h = HostInfoFromTitle(self, L"D:\\g\\GTA6\\game_scarlett_master.exe");

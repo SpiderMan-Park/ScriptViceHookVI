@@ -76,6 +76,8 @@ sdk/examples/native/MountReader.shvi.json
 sdk/examples/native/PackReader.cpp
 sdk/examples/native/PackReader.shvi.json
 sdk/examples/native/README.md
+sdk/examples/native/SessionProbe.cpp
+sdk/examples/native/SessionProbe.shvi.json
 sdk/examples/native/VisePulse.cpp
 sdk/examples/native/VisePulse.shvi.json
 sdk/examples/native/packs/demo/pack.json

@@ -15,7 +15,7 @@ FILE* g_file = nullptr;
 void Init(const std::wstring& path) {
     std::lock_guard lock(g_mutex);
     if (g_file) fclose(g_file);
-    g_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
+    g_file = path.empty() ? nullptr : _wfsopen(path.c_str(), L"w", _SH_DENYWR);
 }
 
 void Write(const char* fmt, ...) {

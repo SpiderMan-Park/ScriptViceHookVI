@@ -64,7 +64,17 @@ def check_title_selection(service, header):
             patch.object(Path, "open", open_file):
         rc, direct = cli("inspect", service, "--title", title)
         expect(rc == 0 and direct["title"]["matched"] and direct["title"]["scope"] == "header only", direct)
-        expect(cli("inspect", service, "--larp", folder) == (rc, direct), "configured header differs")
+        configured = (rc, {**direct, "runner": "larp"})
+        expect(cli("inspect", service, "--larp", folder) == configured, "configured header differs")
+        expect(cli("inspect", service, "--larp", folder, "--runner", "larp") == configured, configured)
+        with patch.object(checker, "selected_title", side_effect=AssertionError("read conflicting title")):
+            rc, report = cli("inspect", service, "--larp", folder, "--runner", "vodka")
+            expect(rc == 2 and "--larp" in report["error"], report)
+        with patch.object(checker, "object_file", return_value={"capabilities": ["host.vodka"]}):
+            rc, report = cli("inspect", service, "--larp", folder)
+            expect(rc == 1 and "host.vodka" in report["results"][0]["reason"], report)
+            rc, report = cli("inspect", service, "--title", title, "--runner", "vodka")
+            expect(rc == 0 and report["runner"] == "vodka" and report["title"] == direct["title"], report)
         with patch.object(checker, "object_file", return_value={"gameBuild": 732}):
             rc, report = cli("inspect", service, "--build", 732)
             expect(rc == 0 and "title" not in report, report)
@@ -105,6 +115,33 @@ def check_title_selection(service, header):
                 raise AssertionError("ambiguous selection accepted")
             except SystemExit as exc:
                 expect(exc.code == 2, "expected a command-line error")
+
+
+def check_runner_selection(service, mixed):
+    def variants(first, second, *options):
+        manifests = [{"id": "Demo", "capabilities": first}, {"id": "demo", "capabilities": second}]
+        with patch.object(checker, "object_file", side_effect=manifests):
+            return cli("inspect", service, mixed, *options)
+
+    rc, report = variants(["host.larp"], ["host.vodka"])
+    expect(rc == 1 and "runner" not in report and report["rejected"] == 2, report)
+    expect(all("duplicate plugin ID" in row["reason"] for row in report["results"]), report)
+    for runner in ("larp", "vodka", "darner", "victory"):
+        other = "host.larp" if runner != "larp" else "host.victory"
+        selected = ["host.integrated", "HOST." + runner.upper()]
+        for order in (0, 1):
+            caps = ([other], selected) if order else (selected, [other])
+            rc, report = variants(*caps, "--runner", runner)
+            expect(rc == 1 and report["runner"] == runner and report["rejected"] == 1, report)
+            expect(report["results"][order]["status"] == "candidate", report)
+            expect(other in report["results"][1 - order]["reason"], report)
+        rc, report = variants(["host.integrated"], selected, "--runner", runner)
+        expect(rc == 1 and all("duplicate plugin ID" in r["reason"] for r in report["results"]), report)
+    for capability in ("host.portable", "host.vise", "host.darner"):
+        rc, report = variants(["host.larp", capability], ["host.future", "natives"], "--runner", "larp")
+        expect(rc == 1 and capability in report["results"][0]["reason"], report)
+        candidate = report["results"][1]
+        expect(candidate["status"] == "candidate" and "host must resolve capabilities" in candidate["notes"], report)
 
 
 def run(service, guest, mixed):
@@ -158,6 +195,7 @@ def run(service, guest, mixed):
             return checker.profile(service)["matched"]
     expect(identity(header), "supported profile")
     check_title_selection(service, header)
+    check_runner_selection(service, mixed)
     for offset in (68, 72, 144):
         other = bytearray(header)
         other[offset] ^= 1
@@ -194,7 +232,7 @@ def run(service, guest, mixed):
     with patch.object(checker, "object_file", return_value={"natives": {"a": first, "b": first}}):
         rc, err = cli("native", "a")
         expect(rc == 2 and "duplicate" in err["error"], err)
-    print("SDK checker passed: three PE fixtures, title selection, manifests, malformed input and native queries")
+    print("SDK checker passed: three PE fixtures, title and runner selection, manifests, malformed input and native queries")
 
 
 if __name__ == "__main__":

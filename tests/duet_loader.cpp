@@ -121,6 +121,7 @@ void run(const fs::path& binaries, const fs::path& testRoot, Case mode) {
     g = core.get();
     g_pluginsRun = false;
     g->host.shviDir = folder.wstring();
+    g->family = runner::Family::Larp;
     g->pluginDir = plugins.wstring();
     auto profile = std::make_unique<OfflineProfile>();
     auto* model = profile.get();

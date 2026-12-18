@@ -3,6 +3,8 @@
 #include "core/core_main.cpp"
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string_view>
 
 using namespace shvi;
@@ -25,6 +27,8 @@ constexpr char helpText[] = "R\xc3\xa9sum\xc3\xa9";
 constexpr char drawLabel[] = "Overlay \xe2\x80\x94 60 fps";
 
 struct Profile final : GameProfile {
+    static inline uint32_t timer = 3421;
+    static inline unsigned timerReads = 0;
     uint64_t memory[4]{}, pin = 0, counter = 0;
     uint32_t context = 0;
     bool sub = false, help = false, completed = false;
@@ -46,7 +50,8 @@ struct Profile final : GameProfile {
     NativeTarget FindTarget(uint64_t h) override {
         if (h != EngineHash("GET_GAME_TIMER")) return {};
         return NativeTarget{[](rage::NativeCallContext* ctx) {
-            *reinterpret_cast<uint64_t*>(ctx->ret) = 3421;
+            ++timerReads;
+            *reinterpret_cast<uint64_t*>(ctx->ret) = timer;
         }};
     }
     int WorldGetAll(uint32_t kind, uint64_t* refs, int max) override {
@@ -126,6 +131,9 @@ struct Profile final : GameProfile {
     }
 };
 
+#ifdef SHVI_SESSION_DRIVER
+#include "session_pipeline.inc"
+#else
 void drive(void* data) {
     auto& p = *static_cast<Profile*>(data);
     ++p.counter;
@@ -177,9 +185,14 @@ void drive(void* data) {
 }
 #include "vise_pipeline.inc"
 #include "vise_contract.inc"
+#endif
 } // namespace
 
+#ifdef SHVI_SESSION_DRIVER
+extern "C" __declspec(dllexport) void check_synthetic_session(const char* family, const wchar_t* path) {
+#else
 int main(int argc,char** argv) {
+#endif
     api = shvi_get_api(1);
     EXPECT(api && shvi_api_compatible(api));
     auto core = std::make_unique<Core>();
@@ -192,6 +205,10 @@ int main(int argc,char** argv) {
     EXPECT(db::Embedded().Valid());
     g->scheduler.SetBoundary(ResetDispatch);
     g->bound.insert(EngineHash("GET_GAME_TIMER"));
+#ifdef SHVI_SESSION_DRIVER
+    CheckRunnerSession(*p, family, path);
+    g = nullptr;
+#else
     if (argc==2 && std::string_view(argv[1])=="guest") {
         const int result=contract::Test();
         g=nullptr;
@@ -235,4 +252,5 @@ int main(int argc,char** argv) {
     g = nullptr;
     std::printf("PASS: %d checks for dispatch, world data, tasks, UTF-8 drawing and session guards\n", checks);
     return 0;
+#endif
 }

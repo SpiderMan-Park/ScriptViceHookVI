@@ -96,8 +96,11 @@ def run(root, guest):
     put(guest_dir + "/duet.asi", guest)
     put(guest_dir + "/duet_core/duet_core.dll", image(duet.DUET_CORE))
     inspect("blocked", "guest_opt_in")
-    put(guest_dir + "/duet.shvi.json", {"api": "vise", "capabilities": ["host.portable"]})
-    inspect("blocked", "wrong_host")
+    for host in ("host.portable", "host.vise", "host.vodka", "HOST.DARNER", "host.victory"):
+        put(guest_dir + "/duet.shvi.json", {"api": "vise", "capabilities": [host]})
+        inspect("blocked", "wrong_host")
+    put(guest_dir + "/duet.shvi.json", {"api": "vise", "capabilities": ["host.integrated", "host.larp"]})
+    inspect("review", "experimental_guest", "no_library")
     put(guest_dir + "/duet.shvi.json", {"api": "vise"})
     inspect("review", "experimental_guest", "no_library")
     put("bin/vise_core.dll", image(duet.VISE_CORE))

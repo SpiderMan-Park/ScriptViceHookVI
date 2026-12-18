@@ -2,7 +2,15 @@
 
 **English** · [Simplified Chinese](README.zh-CN.md)
 
-ScriptViceHookVI loads `.asi` mods for **GTA VI offline story mode** under Larp on Windows x64. Install your mods separately. The runtime has no built-in trainer or menu.
+ScriptViceHookVI loads `.asi` mods for **GTA VI offline story mode** on Windows x64. Install your mods separately. The runtime has no built-in trainer or menu.
+
+## RC4 source preview
+
+The main branch targets **2.0.0-rc.4**. The downloads below still contain RC3 for Larp.
+
+- RC4 recognizes [native mod directories](docs/RUNNERS.md) for Larp, VODKA, Darner and VIctory. The first eligible RC4 copy owns automatic startup. Plugins can [select a runner](docs/MANIFESTS.md#build-and-runner-variants) while retaining the SHVI 1.18 ABI.
+- The log records the first and 120th completed gameplay ticks. The optional [SessionProbe](sdk/examples/native/README.md#check-an-offline-session) checks script resumption and clock progress. The [SDK checker](docs/CHECKER.md#check-a-runner) accepts `--runner`.
+- [RC4 tests](docs/VALIDATION.md) use isolated Windows fixtures and a simulated game profile. Live gameplay on all four runners remains unverified. Only Scarlett 1.0.2.1 is recognized.
 
 ## Download RC3
 
@@ -77,7 +85,7 @@ cmake --build --preset test
 ctest --preset test
 ```
 
-To include prebuilt scripting bridges, follow the [bridge build guide](docs/SCRIPTING.md) with output folders `build/release/lua` and `build/release/csharp`. Run `python -B tools/package_release.py --bridges` after both tests pass. Without the flag the SDK contains source examples only.
+To include prebuilt scripting bridges, follow the [bridge build guide](docs/SCRIPTING.md) with output folders `build/release/lua` and `build/release/csharp`. To include the optional diagnostic ASI, build the [native examples](sdk/examples/native/README.md) in `build/release/native`. After testing, use `python -B tools/package_release.py --bridges --probe`. Omitting both flags produces a source-only set of examples.
 
 The DLL is in `build/release`. The packager checks the embedded source, licenses and catalog, then writes both ZIPs to `dist/`. See [architecture](docs/ARCHITECTURE.md) for the module boundaries and build inputs.
 

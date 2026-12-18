@@ -79,7 +79,7 @@ static vise_status_t StartCallbackHost(const vise_host_api_v1* host,vise_plugin_
     core->adapter=host;
     core->scheduler.SetBoundary(ResetDispatch);
     core->host.shviDir=ModsShviDir();
-    if(SafeMode(core->host.shviDir))return VISE_ERR_UNAVAILABLE;
+    if(core->host.shviDir.empty() || SafeMode(core->host.shviDir))return VISE_ERR_UNAVAILABLE;
     core->pluginDir=core->host.shviDir+L"\\plugins";
     *info = {sizeof(*info), VISE_ABI_MAJOR, VISE_ABI_MINOR,
              {"ScriptHookVI", sizeof("ScriptHookVI") - 1},

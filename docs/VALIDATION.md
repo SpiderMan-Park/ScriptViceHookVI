@@ -1,5 +1,19 @@
 # Validation and scope
 
+## 2.0.0-rc.4 offline verification
+
+The Windows x64 build passed 38 CTest cases, two Lua tests and two C# tests. Windows denied permission to create a file symlink (error 1314), so that subcase was skipped. No game was launched. Live gameplay on [the four runners](RUNNERS.md) remains unverified. Scarlett 1.0.2.1 is still the only supported game build.
+
+| Area | Observations |
+| --- | --- |
+| Runner detection | The player DLL was tested in 23 synthetic Windows process and directory layouts. Cases covered accepted paths, rejected process names and paths, safe mode and duplicate copies. |
+| SessionProbe | A separate test DLL ran the compiled ASI with a simulated clock. All 41 checks passed for each of Larp, VODKA, Darner and VIctory, including script resumption, clock progress and completion of 120 active ticks. The package verifier rejected the test DLL. |
+| DUET | The source-built 2.2.5 loader ran with a test core for 65 ticks in each positive case. F8 and character switching remain unverified. |
+| Extracted packages | The player DLL passed 896 offline checks. All seven native examples built from the extracted SDK. The Lua and C# bridges ran together for 60,000 active ticks on each of two synthetic build keys and unloaded cleanly. |
+| Endurance | The portable host completed 18 start/stop cycles in 90 seconds. Each plugin received 369,088 active ticks. The first, peak and final post-stop handle counts were all 138. |
+
+The player ZIP contains only `ScriptHookVI.dll`, SHA-256 `5af853fee37e1f9645778ecc7f439990b1176bd149dea797f6b096f745eac051`. Rebuilding from its 137 embedded source files reproduced the source archive SHA-256 `560ebada4e1ab219d867ad457aebc94be1ccad10eb571a03778050c937a7ef3e`. Repackaging the same compiled inputs reproduced both ZIPs byte for byte.
+
 ## 2.0.0-rc.3 offline verification
 
 The Windows x64 build passed 31 CTest cases with the optional DUET test enabled, plus two Lua tests and two C# tests. The suite includes the 18 pack-tool cases, 428 mount checks and 638 VISE guest assertions. One file symlink subcase was skipped because the account lacked Windows privilege 1314. The directory junction and hard link checks ran. Keyboard tests supplied synthetic events directly to the callback list. No game or full character editor was launched.

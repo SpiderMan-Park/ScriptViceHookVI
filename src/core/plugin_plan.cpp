@@ -435,6 +435,15 @@ Plan BuildPlan(const std::filesystem::path& directory, const std::vector<std::ws
                 "no plugin variant for game build " + std::to_string(host.gameBuild));
             continue;
         }
+        // Runner-specific providers can share a public ID. Apply host identity
+        // before deduplication, just like the build filter above.
+        for (const auto& cap : e.capabilities) {
+            if (cap.starts_with("host.") && !capabilities.contains(cap)) {
+                item.Reject("missing host capability: " + cap);
+                break;
+            }
+        }
+        if (!e.reason.empty()) continue;
         const auto [it, inserted] = ids.emplace(e.id, i);
         if (!inserted) {
             item.Reject("duplicate plugin ID: " + e.id);

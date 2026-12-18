@@ -15,7 +15,8 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* a) {
     if (!shvi_api_compatible(a))return SHVI_E_ABI_MISMATCH;
     table=a;
     runtime=static_cast<const shvi_runtime_v1*>(shvi_find_service(SHVI_RUNTIME_SERVICE,1));
-    if (!runtime || !runtime->has("host.portable") || runtime->has("natives"))return SHVI_E_FAILED;
+    if (!runtime || !runtime->has("host.portable") || runtime->has("host.integrated") ||
+        runtime->has("natives"))return SHVI_E_FAILED;
     const auto* packs=static_cast<const shvi_resources_v1*>(shvi_find_service(SHVI_RESOURCES_SERVICE,1));
     shvi_resource_info_v1 info{};
     char text[16]{};

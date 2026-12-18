@@ -65,7 +65,7 @@ IDs and capability names use 1 to 64 ASCII characters. Start with a letter or di
 
 Build IDs and version components fit in unsigned 32-bit integers. Write decimal digits without leading zeroes, signs or exponents. The ABI major must be positive. Version ranges, prerelease suffixes and wildcards inside version numbers are unsupported.
 
-## Build-specific alternatives
+## Build and runner variants
 
 A mod author can distribute two ASIs with the same plugin ID when their build sets do not overlap. For example, one portable fixture declares `"gameBuilds": [732, 733]` and the other declares `"gameBuild": 734`. All consumers can keep the same provider ID. The host filters builds before reserving IDs and rejects ambiguous matches. When no variant matches, dependents cannot start. These numbers are test host keys. Only the integrated profile for build 1794606036 is available.
 
@@ -77,7 +77,9 @@ A mod author can distribute two ASIs with the same plugin ID when their build se
 
 Choose the required features individually. The host reports `script_tick`, `diagnostics` and `claims`. Depending on the session, it can also offer `natives`, `resources`, `mount`, `keyboard`, `entities` and `present`. The [mount service](MOUNT.md) requires a verified stage. Check individual native calls and their return values at runtime. VISE capability names such as `fibers` and `overlay_draw` belong to the guest's own capability query.
 
-One host identifier is active at a time. Use `host.larp` for the integrated Larp profile or `host.vise` for a session driven by an external VISE callback host. The optional cooperative host accepts only plugins explicitly requiring `host.portable`. A plugin that specifies this identifier will be rejected by other hosts. The `api` selector and the host identifier describe different sides of the connection. A VISE guest running under Larp selects `"api": "vise"` and can require `"host.larp"`.
+Use `host.integrated` to require an integrated Windows session. Exactly one of `host.larp`, `host.vodka`, `host.darner` or `host.victory` identifies the [runner](RUNNERS.md). For example, two providers may share the ID `compass` if one requires `host.larp` and the other requires `host.vodka`. The loader filters by runner before reserving the ID. If a third provider requires only `host.integrated`, it overlaps both variants and causes a duplicate ID on those two runners. All requirements in one array apply together.
+
+An external VISE callback host supplies `host.vise`. The cooperative host accepts only plugins explicitly requiring `host.portable`. Neither supplies `host.integrated`. A VISE guest under Larp selects `"api": "vise"` and can require `host.larp`.
 
 ## Startup and diagnostics
 

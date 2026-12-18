@@ -8,7 +8,35 @@
 
 namespace fs = std::filesystem;
 
+// runner_boot.py supplies an isolated, empty native mods layout. An unrelated
+// process, wrong path or second DLL must unload after our release.
+static int checkPlacement(const wchar_t* path, bool owner, const wchar_t* duplicate = nullptr) {
+    HMODULE module = LoadLibraryExW(path, nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module || !FreeLibrary(module)) return 20;
+    if (duplicate && checkPlacement(duplicate, false)) return 23;
+    const auto start = GetTickCount64();
+    while (GetTickCount64() - start < 5000) {
+        if (!GetModuleHandleW(path)) return owner ? 21 : 0;
+        if (owner) {
+            const auto log = fs::path(path).parent_path() / L"ScriptHookVI/shvi.log";
+            std::ifstream input(log);
+            const std::string text((std::istreambuf_iterator<char>(input)), {});
+            if (text.find("no game hooks installed") != std::string::npos ||
+                text.find("Safe mode:") != std::string::npos) return 0;
+        }
+        Sleep(10);
+    }
+    return 22;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 || argc == 4) {
+        if (std::wstring(argv[1]) == L"--ignore") return checkPlacement(argv[2], false);
+        if (std::wstring(argv[1]) == L"--owner") {
+            return checkPlacement(argv[2], true, argc == 3 ? nullptr : argv[3]);
+        }
+    }
     if (argc != 2 && argc != 3) return 2;
     const bool safe=argc==3 && std::wstring(argv[2])==L"safe";
     const auto binary = fs::absolute(argv[0]).lexically_normal();

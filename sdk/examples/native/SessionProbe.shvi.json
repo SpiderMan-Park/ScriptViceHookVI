@@ -1,0 +1,8 @@
+{
+  "id": "example.session-probe",
+  "version": "1.0.0",
+  "api": "shvi",
+  "minAbi": "1.18",
+  "gameBuild": 1794606036,
+  "capabilities": ["host.integrated", "script_tick", "natives", "diagnostics"]
+}

@@ -47,6 +47,33 @@ add_test(NAME guest_contract COMMAND pipeline guest)
 set_tests_properties(guest_contract PROPERTIES TIMEOUT 60 RESOURCE_LOCK shvi_warp)
 set_tests_properties(profile_fixture PROPERTIES TIMEOUT 30)
 
+add_executable(session_probe_checks session_probe.cpp)
+target_link_libraries(session_probe_checks PRIVATE ScriptViceHookVI::sdk)
+add_test(NAME session_probe COMMAND session_probe_checks)
+set(probe_source "${PROJECT_SOURCE_DIR}/sdk/examples/native/SessionProbe")
+add_library(probe_asi MODULE "${probe_source}.cpp")
+target_link_libraries(probe_asi PRIVATE ScriptViceHookVI::sdk)
+set_target_properties(probe_asi PROPERTIES PREFIX "" SUFFIX ".asi" OUTPUT_NAME SessionProbe)
+# The SDK looks up the service table by module name. Keep this synthetic
+# profile isolated from the player DLL and out of the package manifests.
+add_library(session_fixture MODULE pipeline.cpp "${SHVI_RC_FILE}")
+target_compile_definitions(session_fixture PRIVATE SHVI_SESSION_DRIVER)
+target_link_libraries(session_fixture PRIVATE runtime)
+set_target_properties(session_fixture PROPERTIES PREFIX "" OUTPUT_NAME ScriptHookVI
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/synthetic/$<CONFIG>"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/synthetic/$<CONFIG>")
+add_dependencies(session_fixture shvi_resources probe_asi)
+add_test(NAME reject_synthetic_runtime COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_fixture.py" $<TARGET_FILE:session_fixture>)
+foreach(family IN ITEMS larp vodka darner victory)
+    add_test(NAME session_${family} COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/session_driver.py" ${family}
+        $<TARGET_FILE:session_fixture> $<TARGET_FILE:probe_asi> "${probe_source}.shvi.json")
+endforeach()
+set_property(SOURCE pipeline.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/session_pipeline.inc")
+set_property(SOURCE session_probe.cpp APPEND PROPERTY OBJECT_DEPENDS "${probe_source}.cpp")
+
 add_executable(larp_layout boot.cpp)
 set_target_properties(larp_layout PROPERTIES
     OUTPUT_NAME larp
@@ -60,6 +87,9 @@ set_target_properties(larp_safe PROPERTIES OUTPUT_NAME larp
 add_dependencies(larp_safe ScriptHookVI)
 add_test(NAME player_safe_mode COMMAND larp_safe $<TARGET_FILE:ScriptHookVI> safe)
 set_tests_properties(player_safe_mode PROPERTIES TIMEOUT 30)
+add_test(NAME runner_boot COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/runner_boot.py" $<TARGET_FILE:larp_layout> $<TARGET_FILE:ScriptHookVI>)
+set_tests_properties(runner_boot PROPERTIES TIMEOUT 90)
 
 # The fixture imports direct entry points and also receives a C ABI table.
 # It requires a marker exported only by the synthetic shutdown host.

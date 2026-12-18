@@ -4,7 +4,7 @@ The Windows DLL owns a single session. Plugins use the SHVI C table and can quer
 
 ```mermaid
 flowchart TD
-    L[Larp mods folder] --> E[DLL entry and startup worker]
+    L[Windows runner mods folder] --> E[DLL entry and startup worker]
     E --> F{Safe mode?}
     F -->|Yes| I[Idle]
     F -->|No| D{Plugins or hot reload?}
@@ -42,7 +42,7 @@ flowchart TD
 
 ## Startup and scheduling
 
-1. `DllMain` checks the host and the DLL location. A worker handles title discovery outside the loader lock.
+1. `DllMain` checks [runner identity and placement](../src/core/runner_layout.h). The first eligible RC4 copy claims a process-specific marker before creating the worker. Subsequent automatic copies remain inactive. A worker handles title discovery outside the loader lock. See the [runner guide](RUNNERS.md) for supported paths and test scope.
 2. The worker chooses a single plugin folder. A primary `safe_mode.on` flag takes precedence over legacy plugins and stops startup before game callbacks. With no ASIs and no hot-reload flag it stops before installing callbacks. An unsupported profile or a missing required signature also leaves the runtime inactive.
 3. The [title finder](../src/core/title_finder.cpp) temporarily holds a reference to each inspected module. After discovery the [profile registry](../src/core/profiles.h) requires one matching target architecture, timestamp and image size. The profile checks the native handlers against the embedded catalog. Only Scarlett 1.0.2.1 is registered.
 4. The host indexes optional [data packs](RESOURCES.md) and a [loose-file stage](MOUNT.md), publishes capabilities and evaluates the [plugin plan](MANIFESTS.md) before loading ASIs. Providers must initialize successfully before their dependents. A sidecar disables hot reload for that session.

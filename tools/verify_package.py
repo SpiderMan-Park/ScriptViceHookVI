@@ -8,9 +8,13 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import sys
 from zipfile import ZipFile
 
 from pack_sources import ROOT, distribution
+
+sys.path.insert(0, str(ROOT / "sdk/tools"))
+from check import inspect_pe
 
 CATALOG_SHA256 = "d39da56e9d8fc8e50b5799d1bf8130b9c81d79a2a9a03be53afb0f5cf0cbbd88"
 
@@ -52,6 +56,11 @@ def resources(dll: Path) -> dict[int, bytes]:
 
 
 def verify(dll: Path) -> None:
+    table = {}
+    expected_exports = {"shvi_get_api", "shvi_query_service"}
+    inspect_pe(dll.read_bytes(), table, expected_exports | {"check_synthetic_session"})
+    if set(table["exports"]) != expected_exports:
+        raise ValueError("Missing player exports or detected a synthetic test host")
     data = resources(dll)
     for key, name in {101: "NOTICE.txt", 102: "data/vi.json",
                       104: "LICENSE", 105: "data/LICENSE"}.items():

@@ -19,13 +19,13 @@ BEGIN
  BEGIN
   BLOCK "040904B0"
   BEGIN
-   VALUE "FileDescription", "ScriptHookVI - offline ASI runtime for Larp (x64)"
+   VALUE "FileDescription", "ScriptHookVI - offline ASI runtime for Windows x64"
    VALUE "FileVersion", "@PROJECT_VERSION@-@SHVI_PRERELEASE@"
    VALUE "InternalName", "ScriptHookVI"
    VALUE "OriginalFilename", "ScriptHookVI.dll"
    VALUE "ProductName", "ScriptViceHookVI"
    VALUE "ProductVersion", "@PROJECT_VERSION@-@SHVI_PRERELEASE@"
-   VALUE "Comments", "Community adaptation for Larp and title build 1.0.2.1"
+   VALUE "Comments", "Offline story mode, title build 1.0.2.1"
    VALUE "LegalCopyright", "ScriptHook VI contributors - GPL-3.0-or-later. See resources 101 and 103 for notices and source."
   END
  END

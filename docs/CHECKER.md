@@ -7,6 +7,7 @@ Run these examples from the package root containing `sdk/` and `data/`.
 
 ```powershell
 python -B sdk/tools/check.py inspect C:\Games\Larp\mods\ScriptHookVI\plugins --larp C:\Games\Larp
+python -B sdk/tools/check.py inspect .\plugins --runner vodka --json
 python -B sdk/tools/check.py inspect .\One.asi --title "C:\Games\Title\game_scarlett_master.exe" --json
 python -B sdk/tools/check.py inspect .\One.asi .\Two.asi --json
 python -B sdk/tools/check.py native GET_GAME_TIMER
@@ -46,6 +47,26 @@ set to `header only`. An unknown or ambiguous profile returns exit code 1,
 An unsafe path, unreadable configuration or malformed header returns
 exit code 2. Neither case falls back to the default key.
 
+## Check a runner
+
+Use `inspect --runner larp`, `--runner vodka`, `--runner darner` or
+`--runner victory` to check the host requirements in `capabilities`.
+`--larp <root>` selects `larp` automatically and rejects a conflicting
+`--runner` with exit code 2. You can combine `--runner` with `--title` or
+`--build`. The JSON report includes `runner` whenever a runner is selected.
+
+Each runner satisfies `host.integrated` and its own capability, such as
+`host.vodka`. A requirement for a different runner, `host.portable` or
+`host.vise` rejects the plugin before it can reserve its ID. For example,
+if two plugins named `compass` require `host.vodka` and `host.larp`
+respectively, selecting `vodka` leaves the first as a candidate and reports
+the second as rejected. The command returns 1 because it reports every
+rejection. If two variants match, both still fail the duplicate ID check.
+
+Without `--runner` or `--larp`, the checker leaves all host capabilities
+unresolved. Selecting a runner makes no check of its installation, version
+or settings. Only a running host can confirm the remaining capabilities.
+
 ## Interpret the inspection
 
 A directory contributes its immediate `.asi` files. All paths in one invocation
@@ -63,8 +84,8 @@ The checker flags GTA V imports from `ScriptHookV.dll`, unknown direct imports,
 wrong architecture, invalid PE structures, unsupported entries, malformed or
 disabled manifests, and duplicate case-insensitive plugin IDs. Without an
 explicit ID it uses the file stem. Manifest compatibility targets ABI 1.18 and
-the selected build number. Capabilities, cross-plugin dependencies and conflicts still
-require host evaluation.
+the selected build number. The host resolves cross-plugin dependencies,
+conflicts and capabilities outside the selected runner checks.
 
 Static inspection cannot establish safety, actual registration, dependency
 availability, matching function signatures or in-game behavior. Dynamically

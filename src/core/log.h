@@ -4,7 +4,7 @@
 
 namespace shvi::log {
 
-void Init(const std::wstring& path);   // optional; without it only OutputDebugString
+void Init(const std::wstring& path);   // an empty path closes the file and keeps OutputDebugString
 void Write(const char* fmt, ...);      // printf-style, appends '\n'
 
 }  // namespace shvi::log

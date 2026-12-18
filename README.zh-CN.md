@@ -2,7 +2,15 @@
 
 [English](README.md) · **简体中文**
 
-在 Windows x64 上通过 Larp 游玩 **GTA VI 离线剧情模式**时，ScriptViceHookVI 可以加载 `.asi` 模组。运行库不含修改器或内置菜单，模组需单独安装。
+ScriptViceHookVI 可以在 Windows x64 上为 **GTA VI 离线剧情模式**加载 `.asi` 模组。运行库不含修改器或内置菜单，模组需单独安装。
+
+## RC4 源码预览
+
+主分支已更新到 **2.0.0-rc.4**。下方下载链接仍指向适用于 Larp 的 RC3。
+
+- RC4 可识别 Larp、VODKA、Darner 和 VIctory 的[原生模组目录](docs/RUNNERS.md)。同一进程只让首个符合条件的 RC4 副本自动启动。插件可[按运行器选择版本](docs/MANIFESTS.md#build-and-runner-variants)，SHVI 接口保持 ABI 1.18。
+- 日志会记录第 1 和第 120 次完成的剧情回调。可选的 [SessionProbe 自检插件](sdk/examples/native/README.md#check-an-offline-session)会验证脚本能否暂停并恢复，以及游戏计时器是否前进。[SDK 检查工具](docs/CHECKER.md#check-a-runner)新增 `--runner` 参数。
+- [RC4 测试](docs/VALIDATION.md)使用隔离的 Windows 测试进程和模拟游戏数据。四类运行器均未完成 RC4 游戏内实测，游戏版本仍限 Scarlett 1.0.2.1。
 
 ## 下载 RC3
 
@@ -77,7 +85,7 @@ cmake --build --preset test
 ctest --preset test
 ```
 
-要在 SDK 中加入编译好的桥接插件，请按[脚本构建说明](docs/SCRIPTING.md)分别构建到 `build/release/lua` 和 `build/release/csharp`。测试通过后运行 `python -B tools/package_release.py --bridges`。省略这个参数时，SDK 只包含示例源码。
+要在 SDK 中加入编译好的桥接插件，请按[脚本构建说明](docs/SCRIPTING.md)分别构建到 `build/release/lua` 和 `build/release/csharp`。要加入可选自检插件，请把 [C++ 示例](sdk/examples/native/README.md)构建到 `build/release/native`。测试通过后运行 `python -B tools/package_release.py --bridges --probe`。省略这两个参数时，SDK 只包含示例源码。
 
 DLL 位于 `build/release`。打包工具会核对内嵌源码、许可证和原生函数数据库，再将两个 ZIP 写入 `dist/`。模块分工与构建输入见[架构说明](docs/ARCHITECTURE.md)。
 

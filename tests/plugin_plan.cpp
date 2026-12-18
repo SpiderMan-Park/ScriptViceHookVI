@@ -144,6 +144,30 @@ void HostRequirements() {
           "explicit portable opt-in missing");
 }
 
+void RunnerVariants() {
+    Fixture variants;
+    for (const auto* name : {"larp", "vodka", "darner", "victory", "vise", "portable"}) {
+        const std::string family(name);
+        variants.Add(std::wstring(family.begin(), family.end()),
+            R"({"id":"shared","capabilities":["host.)" + family + R"("]})");
+    }
+    variants.Add(L"client", R"({"dependencies":{"shared":"*"},"capabilities":["host.integrated"]})");
+    variants.Add(L"impossible", R"({"id":"shared","capabilities":["host.larp","host.darner"]})");
+    for (const auto* name : {"larp", "vodka", "darner", "victory"}) {
+        const std::string family(name);
+        const Host selected{1, 18, 1794606036, {"host.integrated", "host." + family}};
+        const auto plan = variants.Run(selected);
+        Check(Loaded(plan) == std::vector<std::string>{"shared", "client"}, "runner variant selection");
+        Check(plan.load[0].name == std::wstring(family.begin(), family.end()) + L".asi", "wrong runner");
+        Rejected(plan, L"impossible.asi", "missing host capability");
+    }
+    variants.Add(L"both", R"({"id":"shared","capabilities":["host.integrated"]})");
+    const auto ambiguous = variants.Run({1, 18, 1794606036, {"host.integrated", "host.larp"}});
+    Check(ambiguous.load.empty(), "overlapping runner variants must not start");
+    Rejected(ambiguous, L"larp.asi", "duplicate plugin ID");
+    Rejected(ambiguous, L"both.asi", "duplicate plugin ID");
+}
+
 void BuildVariants() {
     Fixture f;
     f.Add(L"first", R"({"id":"map","gameBuilds":[732,733]})");
@@ -325,6 +349,7 @@ int main() {
         Legacy();
         DependencyOrder();
         HostRequirements();
+        RunnerVariants();
         BuildVariants();
         InterfaceEligibility();
         BadGraph();

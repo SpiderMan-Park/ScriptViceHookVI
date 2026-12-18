@@ -10,7 +10,7 @@ import stat
 import sys
 
 sys.dont_write_bytecode = True
-from check import DATABASE, MIB, info, inspect_pe, manifest, object_file, read, require
+from check import DATABASE, MIB, HostMismatch, info, inspect_pe, manifest, object_file, read, require
 
 
 BUILD = "1.0.2.1"
@@ -210,14 +210,9 @@ class Audit:
                 row = {"api": "auto", "notes": [], "id": "duet"}
                 try:
                     present(path)
-                    manifest(path, row)
-                    sidecar = path.with_suffix(".shvi.json")
-                    if present(sidecar):
-                        caps = object_file(sidecar, 65536).get("capabilities", [])
-                        require(isinstance(caps, list) and all(isinstance(c, str) for c in caps),
-                                "invalid capabilities")
-                        if {"host.portable", "host.vise"}.intersection(c.lower() for c in caps):
-                            self.note("wrong_host", sidecar, "the integrated guest route needs host.larp")
+                    manifest(path, row, runner="larp")
+                except HostMismatch as exc:
+                    self.note("wrong_host", path.with_suffix(".shvi.json"), exc)
                 except ERRORS as exc:
                     if str(exc) == "disabled by manifest":
                         self.note("inactive_copy", path, exc, "warning")

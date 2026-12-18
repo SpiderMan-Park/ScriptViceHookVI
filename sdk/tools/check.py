@@ -28,6 +28,12 @@ BUILD = 1794606036
 PROFILE = (0x8664, BUILD, 184995840)
 PROFILES = (("scarlett-1.0.2.1", PROFILE),)
 TITLE_IMAGE = "game_scarlett_master.exe"
+RUNNERS = ("larp", "vodka", "darner", "victory")
+HOST_CAPS = {"host." + name for name in (*RUNNERS, "integrated", "vise", "portable")}
+
+
+class HostMismatch(ValueError):
+    """A valid manifest selected a different host."""
 
 
 def require(ok, message):
@@ -210,7 +216,7 @@ def version(value, count):
     return tuple(map(int, parts))
 
 
-def manifest(path, out, build=BUILD):
+def manifest(path, out, build=BUILD, runner=None):
     sidecar = path.with_suffix(".shvi.json")
     try:
         obj = object_file(sidecar, 65536)
@@ -218,10 +224,10 @@ def manifest(path, out, build=BUILD):
         return
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"invalid manifest: {exc}") from exc
-    apply_manifest(obj, out, build)
+    apply_manifest(obj, out, build, runner)
 
 
-def apply_manifest(obj, out, build=BUILD):
+def apply_manifest(obj, out, build=BUILD, runner=None):
     require(isinstance(obj, dict), "expected a manifest object")
     fields = {"id", "version", "api", "minAbi", "gameBuild", "gameBuilds", "enabled",
               "capabilities", "dependencies", "conflicts"}
@@ -233,13 +239,17 @@ def apply_manifest(obj, out, build=BUILD):
         out["id"] = identifier(obj["id"])
     if "version" in obj:
         version(obj["version"], 3)
-    conflicts = set()
+    conflicts, hosts = set(), set()
     for field in ("capabilities", "conflicts", "dependencies"):
         items = obj.get(field, {} if field == "dependencies" else [])
         require(isinstance(items, dict if field == "dependencies" else list) and len(items) <= 128,
                 "invalid " + field)
         ids = {identifier(key) for key in items}
         require(len(ids) == len(items), "duplicates in " + field)
+        if field == "capabilities" and runner is not None:
+            hosts = ids & HOST_CAPS
+            if hosts == ids:
+                continue
         if field == "conflicts":
             require(out["id"] not in ids, "plugin conflicts with itself")
             conflicts = ids
@@ -264,10 +274,15 @@ def apply_manifest(obj, out, build=BUILD):
         require(build in keys, f"no variant for game build {build}")
     require(type(obj.get("enabled", True)) is bool, "enabled must be a boolean")
     require(obj.get("enabled", True), "disabled by manifest")
+    if runner is not None:
+        missing = hosts - {"host.integrated", "host." + runner}
+        if missing:
+            raise HostMismatch("missing host capability: " + min(missing))
 
 
-def inspect(paths, build=BUILD):
+def inspect(paths, build=BUILD, runner=None):
     """Inspect one plugin set. A directory contributes its immediate ASI files only."""
+    require(runner is None or runner in RUNNERS, "invalid runner")
     results, ids = [], {}
     def check(path):
         key = path.stem.lower()
@@ -278,7 +293,7 @@ def inspect(paths, build=BUILD):
         results.append(row)
         try:
             require(path.suffix.lower() == ".asi", "expected an .asi file")
-            manifest(path, row, build)
+            manifest(path, row, build, runner)
             ids.setdefault(row["id"], []).append(row)
             inspect_pe(read(path, 128 * MIB), row)
         except (ValueError, OSError, RecursionError) as exc:
@@ -387,13 +402,19 @@ def inspection(args):
     build = args.build
     require(0 < build < 2**32, "invalid build key")
     result = {"results": [], "rejected": 0}
+    runner = args.runner
+    if args.larp is not None:
+        require(runner in (None, "larp"), "--larp requires the larp runner")
+        runner = "larp"
+    if runner is not None:
+        result["runner"] = runner
     if args.title is not None or args.larp is not None:
         title = result["title"] = selected_title(args.title, args.larp)
         if not title["matched"]:
             result["error"] = "Unknown or ambiguous title profile. No plugins inspected."
             return result, 1
         build = title["gameBuild"]
-    rows = inspect(args.paths, build)
+    rows = inspect(args.paths, build, runner)
     result.update(results=rows, rejected=sum(r["status"] == "rejected" for r in rows))
     return result, int(result["rejected"] > 0)
 
@@ -437,6 +458,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     scan = commands.add_parser("inspect", help="inspect ASI files and immediate directory contents")
     scan.add_argument("paths", type=Path, nargs="+")
+    scan.add_argument("--runner", choices=RUNNERS, help="check manifest host requirements for this runner")
     source = scan.add_mutually_exclusive_group()
     source.add_argument("--build", type=int, default=BUILD, help="check plugin selection for a host key")
     source.add_argument("--title", type=Path, help="select a known build from a local title EXE header")
@@ -468,6 +490,8 @@ def main(argv=None):
     elif args.command == "profile":
         print_profile(result)
     elif args.command == "inspect":
+        if "runner" in result:
+            print(f"Selected runner: {result['runner']}")
         if "title" in result:
             print_profile(result["title"])
             if "error" in result:
