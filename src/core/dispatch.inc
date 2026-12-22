@@ -9,7 +9,13 @@ struct Staging {
     void* fiber=nullptr;
 };
 thread_local Staging staging;
+thread_local int canvasDepth=0;
+void closeClip(){
+    draw::Item i;i.kind=draw::Item::Kind::ClipPop;
+    draw::List().AddShape(std::move(i));--canvasDepth;
+}
 void ResetDispatch(){
+    while(canvasDepth>0)closeClip();
     staging={};
     if(g && g->profile)g->profile->EndScriptContexts();
 }
@@ -25,6 +31,7 @@ static void ResolveCatalog(Core& c){
         for(const auto& n:t->natives)if(!n.deny)add(EngineHash(n.name));
     }
     c.boundCount=static_cast<int>(c.bound.size());
+    for (const auto& ext: optional::calls) add(ext.key);
     for(const char* n:{"UI_DRAW_RECT","UI_DRAW_TEXT","UI_DISABLE_MENU_CONTROLS","STRING_HASH",
         "PARAM_GET_FLOAT","PARAM_GET_INT","VI_GET_JASON_VEHICLE_SERVICE","VI_GET_JASON_VEHICLE_ITEM_SERIAL"})add(EngineHash(n));
 }
@@ -34,6 +41,7 @@ static bool CanDispatch(){
 void ApiNativeInit(uint64_t hash) {
     auto& s=staging;
     s={};
+    s.hash=hash;
     if(!CanDispatch()){s.error=SHVI_E_NOT_READY;return;}
     s.fiber=FiberScheduler::InScript()?GetCurrentFiber():nullptr;
     s.hash=db::Embedded().Normalize(hash);
@@ -49,6 +57,12 @@ void ApiNativePush64(uint64_t value) {
 uint64_t* ApiNativeCall() {
     auto& s=staging;
     std::memset(s.result,0,sizeof s.result);
+    const auto* extension=optional::Lookup(s.hash);
+    if(extension){
+        s.result[0]=UINT64_MAX;
+        if(s.n!=extension->arity && !s.error)s.error=SHVI_E_INVALID_ARG;
+        if(!s.error && (!g || !g->bound.contains(s.hash)))s.error=SHVI_E_UNSUPPORTED;
+    }
     if(!CanDispatch()){s.pending=false;s.error=SHVI_E_NOT_READY;return s.result;}
     if(!std::exchange(s.pending,false)||s.fiber!=(FiberScheduler::InScript()?GetCurrentFiber():nullptr)){
         s.error=SHVI_E_INVALID_ARG;return s.result;
@@ -130,4 +144,3 @@ uint64_t* ApiGlobalPtr(int32_t index) {
     if(ApiStaticPtr(f.program,f.module,f.offset+7)!=base+7)return nullptr;
     return reinterpret_cast<uint64_t*>(base);
 }
-

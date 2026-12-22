@@ -20,6 +20,7 @@ shviLanguage getNativeCount shviLog logLine shviMark getPluginCount shviRejected
 getPluginInfo shviModsDir shviModFolder shviGetStatus gameInView shviKeyDown blockGameInput
 showNotification createTexture drawImage drawRect drawText getTextWidth worldGetAllPeds
 worldGetAllVehicles worldGetAllObjects shviEntityPtr shviStaticSlot shviStaticPtr getGlobalPtr
+eventSubscribe eventUnsubscribe eventEmit getHookFeature hudSubtitle hudSubtitleClear getHookVersion getHookBuild getLayerName getGameBuildName blockGameKey worldGetAll spawnVehicle spawnObject giveWeapon vehiclePlateGet vehiclePlateSet
 getGameBase spawnPed shvi_get_api shvi_query_service
 """.split())
 ENTRY = {"shvi_plugin_load", "shvi_plugin_unload", "vise_plugin_init"}

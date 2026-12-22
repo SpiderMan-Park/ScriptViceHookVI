@@ -84,9 +84,12 @@ sdk/examples/native/packs/demo/pack.json
 sdk/examples/native/packs/demo/title.txt
 sdk/examples/native/stage/demo/message.txt
 sdk/examples/native/stage/demo/pack.json
+sdk/include/shvi/canvas.h
+sdk/include/shvi/controls.h
 sdk/include/shvi/game_mount.h
 sdk/include/shvi/host.h
 sdk/include/shvi/larp.h
+sdk/include/shvi/menu.h
 sdk/include/shvi/mount.h
 sdk/include/shvi/natives_meta.inc
 sdk/include/shvi/natives_vi.hpp
@@ -95,6 +98,9 @@ sdk/include/shvi/resources.h
 sdk/include/shvi/services.h
 sdk/include/shvi/shvi.h
 sdk/include/shvi/shvi.hpp
+sdk/include/shvi/sound.h
+sdk/include/shvi/story.h
+sdk/include/shvi/toolkit.h
 sdk/include/shvi/ui.hpp
 sdk/include/shvi/version.h
 sdk/include/shvi/vi_ui.hpp

@@ -18,11 +18,20 @@
 #include "crossmap.h"
 #include "denylist.h"
 #include "engine_call.h"
+#include "optional_natives.h"
 #include "fiber_scheduler.h"
 #include "game_profile.h"
 #include "host_info.h"
 #include "hot_reload.h"
 #include "input_block.h"
+#include <shvi/toolkit.h>
+#include "plugin_messages.h"
+#include "plugin_menu.h"
+#include "plugin_sound.h"
+#include <shvi/sound.h>
+#include <shvi/controls.h>
+#include <shvi/canvas.h>
+#include <Xinput.h>
 #include "invoker.h"
 #include "log.h"
 #include "native_table.h"
@@ -59,6 +68,7 @@
 #include <vector>
 
 namespace shvi {
+namespace toolkit { static void reap(); }
 void RunBenchmarkPostPhysicsCallback();
 namespace {
 
@@ -83,6 +93,12 @@ struct HotReload {
 };
 
 struct Core {
+    struct PendingTask {
+        uint64_t task{},pin{},serial{};
+        bool suspended{};
+    } toolkitTask;
+    uint32_t subtitleSequence{};
+
     HostInfo host;
     runner::Family family = runner::Family::None;
     std::optional<int> earlyStage;
@@ -95,6 +111,10 @@ struct Core {
     NativeIdIndex nativeIds;                   // ABI 1.16 native_hash_from_id; built before plugins load, then read-only
     CallbackList<> tickCallbacks;              // ABI 1.1 tick_register
     GuestEvents events;
+    PluginMessages messages;
+    PluginMenu menus;
+    PluginSound sounds;
+    std::atomic<int32_t> wheelTotal{};
     ReadyGate ready;                           // T2.6: game in play + guard
     CallbackList<std::uint32_t, int> keys;     // keyboard_register
     std::atomic<uint32_t> keyEpoch{};
@@ -151,6 +171,7 @@ std::atomic<void*> benchmarkPostPhysicsOwner{};  // module that holds the callba
 // ------------------------------------------------------------------ keyboard
 LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     auto orig = reinterpret_cast<WNDPROC>(g->origWndProc.load());
+    if (msg==WM_MOUSEWHEEL)g->wheelTotal.fetch_add(GET_WHEEL_DELTA_WPARAM(w));
     if (msg==WM_KILLFOCUS || (msg==WM_ACTIVATEAPP && !w)) ++g->keyEpoch;
     if (auto ev = TranslateKeyMessage(msg, w, l); ev && !g->guard.Latched())
         g->keys.Run(ev->vk, ev->down ? 1 : 0);
@@ -269,6 +290,9 @@ void OnTick() {  // game script thread, once per frame
     g->scriptTid=GetCurrentThreadId();
     g->notesShown=false;
     t_inTickCallback = true;
+    toolkit::reap();
+    g->messages.Drain(ResetDispatch);
+    g->menus.Drain(ResetDispatch);
     DrainGuestEvents();
     g->tickCallbacks.RunAfter(ResetDispatch);
     t_inTickCallback = false;
@@ -333,6 +357,9 @@ void ApiModuleUnregister(void* module) {
         std::lock_guard lock(g->claimMu);
         std::erase_if(g->claims,[module](const auto& item){return item.second==module;});
     }
+    g->messages.RemoveOwner(module);
+    g->menus.RemoveOwner(module);
+    g->sounds.RemoveOwner(module);
     g->scheduler.RemoveOwner(module);
     g->tickCallbacks.RemoveOwner(module);
     g->keys.RemoveOwner(module);

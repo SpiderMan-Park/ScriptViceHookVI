@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <climits>
+#include <memory>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -163,6 +164,7 @@ struct TexEntry {
     std::wstring path;
     void* owner = nullptr;
     TexState state = TexState::Pending;
+    std::shared_ptr<const std::vector<std::uint8_t>> pixels;
     ID3D12Resource* res = nullptr;
     UINT slot = kNoSlot;  // texture slot, see kSrvHeapSize
     UINT width = 0, height = 0;
@@ -454,7 +456,9 @@ using TexViews = std::unordered_map<std::uint32_t, TexView>;
 void PrepareTextures(Chain& c, const draw::Frame* frame, TexViews* views) {
     struct Want {
         std::uint32_t id;
-        std::wstring path;  // set: decode it this frame
+        std::wstring path;
+        std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+        UINT width,height;
     };
     std::vector<Retired> finished;
     std::vector<Want> decode;
@@ -485,7 +489,7 @@ void PrepareTextures(Chain& c, const draw::Frame* frame, TexViews* views) {
                     views->emplace(it.texture, TexView{TexGpu(c, e->second.slot), e->second.width, e->second.height});
                 } else if (e->second.state == TexState::Pending && decode.size() < kDecodesPerFrame &&
                            std::none_of(decode.begin(), decode.end(), [&](const Want& w) { return w.id == it.texture; })) {
-                    decode.push_back({it.texture, e->second.path});
+                    decode.push_back({it.texture,e->second.path,e->second.pixels,e->second.width,e->second.height});
                 }
             }
         }
@@ -499,12 +503,14 @@ void PrepareTextures(Chain& c, const draw::Frame* frame, TexViews* views) {
         ID3D12Resource* tex = nullptr;
         ID3D12Resource* upload = nullptr;
         UINT slot = kNoSlot;
-        bool ok = DecodeImage(want.path, &px, &w, &h, &why);
+        bool ok = bool(want.pixels);
+        if(ok){w=want.width;h=want.height;}
+        else ok = DecodeImage(want.path, &px, &w, &h, &why);
         if (ok && (slot = TexSlotAlloc(c)) == kNoSlot) {
             ok = false;
             why = "all " + std::to_string(kTextureSlots) + " image slots in use";
         }
-        if (ok && !UploadTexture(c, px, w, h, slot, &tex, &upload)) {
+        if (ok && !UploadTexture(c, want.pixels?*want.pixels:px, w, h, slot, &tex, &upload)) {
             ok = false;
             why = "creating the GPU texture failed";
         }
@@ -514,7 +520,7 @@ void PrepareTextures(Chain& c, const draw::Frame* frame, TexViews* views) {
             std::lock_guard<std::mutex> lock(t.mu);
             if (upload) t.retired.push_back({upload, kNoSlot, c.fenceLast + 1, true});  // read by this frame's copy
             auto e = t.map.find(want.id);
-            if (e == t.map.end()) {  // freed while it decoded: retire what was built
+            if (e == t.map.end() || want.pixels!=e->second.pixels) {  // removed or updated during upload
                 freed = true;
                 if (tex) t.retired.push_back({tex, slot, c.fenceLast + 1, true});
             } else if (ok) {
@@ -773,9 +779,27 @@ ImU32 Col(std::uint32_t rgba) {
 
 void DrawItems(const Chain& c, ImDrawList* dl, const draw::Frame& frame, const TexViews& views, float W, float H) {
     ImFont* fallback = c.fonts[draw::kFontRegular] ? c.fonts[draw::kFontRegular] : ImGui::GetFont();
+    int clips=0;
     for (const draw::Item& it : frame) {
         ImFont* font = it.font >= 0 && it.font < draw::kFontCount && c.fonts[it.font] ? c.fonts[it.font] : fallback;
         ImU32 col = Col(it.rgba);
+        using Kind=draw::Item::Kind;
+        if(it.kind==Kind::ClipPush){
+            dl->PushClipRect({it.x*W,it.y*H},{(it.x+it.w)*W,(it.y+it.h)*H},true);++clips;continue;
+        }
+        if(it.kind==Kind::ClipPop){if(clips>0){dl->PopClipRect();--clips;}continue;}
+        if(it.kind==Kind::Line){
+            dl->AddLine({it.x*W,it.y*H},{it.w*W,it.h*H},col,(std::max)(0.5f,it.scale*H));continue;
+        }
+        if(it.kind==Kind::Polygon){
+            const int count=int(it.points.size()/2);
+            if(count>=3&&count<=64){
+                ImVec2 points[64];
+                for(int i=0;i<count;++i)points[i]={it.points[2*i]*W,it.points[2*i+1]*H};
+                dl->AddConcavePolyFilled(points,count,col);
+            }
+            continue;
+        }
         if (it.kind == draw::Item::Kind::Rect) {
             dl->AddRectFilled(ImVec2(it.x * W, it.y * H), ImVec2((it.x + it.w) * W, (it.y + it.h) * H), col);
             continue;
@@ -788,7 +812,7 @@ void DrawItems(const Chain& c, ImDrawList* dl, const draw::Frame& frame, const T
             const float y1 = it.h > 0 ? (it.y + it.h) * H
                                       : y0 + (x1 - x0) * float(v->second.height) / float(v->second.width);
             dl->AddImage(ImTextureRef(static_cast<ImTextureID>(v->second.gpu.ptr)), ImVec2(x0, y0), ImVec2(x1, y1),
-                         ImVec2(0, 0), ImVec2(1, 1), col);
+                         ImVec2(it.u0,it.v0), ImVec2(it.u1,it.v1), col);
             continue;
         }
         float size = it.scale * H * kTextScale;
@@ -801,6 +825,7 @@ void DrawItems(const Chain& c, ImDrawList* dl, const draw::Frame& frame, const T
         else if (it.align == 2) px -= ts.x;
         dl->AddText(font, size, ImVec2(px, it.y * H), col, b, e);
     }
+    while(clips-->0)dl->PopClipRect();
 }
 
 // ------------------------------------------------------------------ the present step
@@ -1577,6 +1602,45 @@ bool TextureExists(std::uint32_t id) {
     return t.map.count(id) != 0;
 }
 
+std::uint32_t Pixels(void* owner,std::uint32_t id,const std::uint32_t* bgra,int width,int height) {
+    if(!owner||!bgra||width<1||height<1||width>int(kMaxTextureSide)||height>int(kMaxTextureSide))return 0;
+    auto& t=Tex();
+    const size_t bytes=size_t(width)*height*4;
+    if(bytes>16*1024*1024)return 0;
+    auto px=std::make_shared<std::vector<std::uint8_t>>(bytes);
+    for(size_t i=0;i<bytes;i+=4){
+        auto v=bgra[i/4];
+        (*px)[i]=uint8_t(v>>16);(*px)[i+1]=uint8_t(v>>8);(*px)[i+2]=uint8_t(v);(*px)[i+3]=uint8_t(v>>24);
+    }
+    std::lock_guard lock(t.mu);
+    size_t total=bytes;
+    for(const auto& [key,item]:t.map)if(key!=id&&item.pixels)total+=item.pixels->size();
+    if(total>64*1024*1024)return 0;
+    if(id){
+        auto entry=t.map.find(id);
+        if(entry==t.map.end()||entry->second.owner!=owner||!entry->second.pixels)return 0;
+        auto& e=entry->second;
+        if(e.res||e.slot!=kNoSlot)t.retired.push_back({e.res,e.slot,0,false});
+    }else{
+        if(t.map.size()>=4096||t.nextId>INT_MAX)return 0;
+        id=t.nextId++;
+    }
+    auto& e=t.map[id];
+    e={};e.owner=owner;e.pixels=std::move(px);e.width=UINT(width);e.height=UINT(height);
+    return id;
+}
+bool ImageSize(std::uint32_t id,int& width,int& height){
+    auto& t=Tex();std::lock_guard lock(t.mu);auto e=t.map.find(id);
+    if(e==t.map.end()||!e->second.width)return false;
+    width=int(e->second.width);height=int(e->second.height);return true;
+}
+bool FreeImage(void* owner,std::uint32_t id){
+    if(!owner||!id)return false;
+    auto& t=Tex();std::lock_guard lock(t.mu);auto it=t.map.find(id);
+    if(it==t.map.end()||it->second.owner!=owner)return false;
+    if(it->second.res||it->second.slot!=kNoSlot)t.retired.push_back({it->second.res,it->second.slot,0,false});
+    t.map.erase(it);return true;
+}
 void TextureFreeOwner(void* owner) {
     if (!owner) return;
     TextureStore& t = Tex();

@@ -29,6 +29,7 @@ SHVIX uint64_t shviNativeByName(const char* name){
     if(Conflict(catalog.Normalize(key)))return 0;
     if(key==EngineHash("UI_DRAW_TEXT")||key==EngineHash("UI_DRAW_RECT")||
        key==EngineHash("UI_DISABLE_MENU_CONTROLS")||key==EngineHash("STRING_HASH"))return key;
+    if(optional::Lookup(key))return ApiNativeExists(key)?key:0;
     return catalog.Id(key);
 }
 SHVIX int getGameVersion(){return ApiGameBuild()==1794606036u?1021:0;}
@@ -98,7 +99,7 @@ SHVIX void drawText(const char* text,float x,float y,float size,uint32_t rgba,in
     if(strnlen_s(text,4097)>4096)return;
     draw::Text(text,x,y,size/overlay::kTextScale,0,rgba,align);
 }
-SHVIX float getTextWidth(const char* text,float size){
+static float measureLabel(const char* text,float size,int face){
     if(!CanDispatch()||!text||!(size>0&&size<=1))return 0;
     size_t n=strnlen_s(text,4097);
     if(n==0||n>4096)return 0;
@@ -106,8 +107,8 @@ SHVIX float getTextWidth(const char* text,float size){
     auto state=overlay::GetStatus();
     auto w=state.width?state.width:1920u,h=state.height?state.height:1080u;
     HDC dc=CreateCompatibleDC(nullptr);if(!dc)return 0;
-    auto font=CreateFontW(-std::max(1,static_cast<int>(size*h+.5f)),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    auto font=CreateFontW(-std::max(1,static_cast<int>(size*h+.5f)),0,0,0,face==1||face==2?FW_BOLD:FW_NORMAL,0,0,0,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,DEFAULT_PITCH,face==2?L"Impact":L"Segoe UI");
     if(!font){DeleteDC(dc);return 0;}
     auto old=SelectObject(dc,font); SIZE bounds{};
     auto measured=GetTextExtentPoint32W(dc,str.c_str(),static_cast<int>(str.size()),&bounds);
@@ -127,5 +128,9 @@ SHVIX BOOL spawnPed(uint64_t model,Vec4 pos,float heading,shvi_entity_ref* out){
     if(!std::isfinite(pos.x)||!std::isfinite(pos.y)||!std::isfinite(pos.z)||!std::isfinite(heading))return FALSE;
     return ApiPedCreate(model,pos.x,pos.y,pos.z,heading,8000,out)==SHVI_OK;
 }
+#include "toolkit.inc"
+#include "menu.inc"
+SHVIX float getTextWidth(const char* text,float size){return measureLabel(text,size,0);}
+#include "canvas.inc"
+#include "sound.inc"
 #undef SHVIX
-

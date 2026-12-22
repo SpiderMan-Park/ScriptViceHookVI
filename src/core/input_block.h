@@ -26,15 +26,28 @@ public:
     static constexpr std::uint64_t kLapseMs = 500;
 
     // Game thread, during a tick.
+    bool RequestKey(int vk) {
+        if (vk<1 || vk>255) return false;
+        keys_[vk/64] |= std::uint64_t{1} << (vk%64);
+        return true;
+    }
     void Request(std::uint32_t flags) { next_ |= flags & kBlockAll; }
     // Game thread, at the end of a tick: what was asked this tick holds until the next one.
     void Publish(std::uint64_t nowMs) {
-        published_.store((nowMs << 8) | next_, std::memory_order_relaxed);
+        for (int i=0;i<4;++i) {
+            active_[i].store(keys_[i],std::memory_order_relaxed);
+            keys_[i]=0;
+        }
+        published_.store((nowMs << 8) | next_, std::memory_order_release);
         next_ = 0;
     }
     // Gate closed or guard latched: nothing blocked from now on.
     void Clear() {
         next_ = 0;
+        for (int i=0;i<4;++i) {
+            keys_[i]=0;
+            active_[i].store(0,std::memory_order_relaxed);
+        }
         published_.store(0, std::memory_order_relaxed);
     }
     // Any thread (the hooks). One atomic word holds both flags and time, so they always match.
@@ -42,9 +55,18 @@ public:
         std::uint64_t p = published_.load(std::memory_order_relaxed);
         return (p & flag) != 0 && nowMs - (p >> 8) < kLapseMs;  // a time ahead of now wraps: not blocked
     }
+    bool BlocksKey(int vk, std::uint64_t nowMs) const {
+        if(vk<1 || vk>255)return false;
+        auto p=published_.load(std::memory_order_acquire);
+        if(nowMs-(p>>8)>=kLapseMs)return false;
+        return (p&kBlockKeyboard)!=0 ||
+               (active_[vk/64].load(std::memory_order_relaxed)&(std::uint64_t{1}<<(vk%64)))!=0;
+    }
     std::uint32_t Pending() const { return next_; }
 
 private:
+    std::uint64_t keys_[4]{};
+    std::atomic<std::uint64_t> active_[4]{};
     std::uint32_t next_ = 0;                 // asked during the current tick
     std::atomic<std::uint64_t> published_{0};  // (tick time ms << 8) | flags
 };

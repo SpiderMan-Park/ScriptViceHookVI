@@ -8,6 +8,21 @@ add_test(NAME distribution
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/verify_package.py"
             $<TARGET_FILE:ScriptHookVI>)
 
+add_executable(optional_natives_test optional_natives_test.cpp)
+target_include_directories(optional_natives_test PRIVATE "${shvi_test_src}" "${shvi_test_src}/core" "${shvi_test_sdk}")
+add_test(NAME optional_natives COMMAND optional_natives_test)
+add_executable(story_controls_test story_controls_test.cpp)
+target_include_directories(story_controls_test PRIVATE "${shvi_test_src}")
+add_test(NAME story_controls COMMAND story_controls_test)
+
+set_property(SOURCE core.cpp overlay/warp_test.cpp plugin_menu_test.cpp dll_offline.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${PROJECT_SOURCE_DIR}/src/engine/draw.h" "${PROJECT_SOURCE_DIR}/src/core/plugin_menu.h"
+    "${PROJECT_SOURCE_DIR}/src/core/plugin_sound.h" "${shvi_test_sdk}/shvi/sound.h"
+    "${shvi_test_sdk}/shvi/menu.h" "${shvi_test_sdk}/shvi/controls.h" "${shvi_test_sdk}/shvi/canvas.h")
+add_executable(plugin_menu_test plugin_menu_test.cpp)
+target_include_directories(plugin_menu_test PRIVATE "${shvi_test_src}" "${shvi_test_sdk}")
+add_test(NAME menu_registry COMMAND plugin_menu_test)
+
 add_executable(shvi_tests core.cpp)
 target_include_directories(shvi_tests PRIVATE "${shvi_test_src}" "${shvi_test_src}/core" "${shvi_test_sdk}")
 target_compile_definitions(shvi_tests PRIVATE SHVI_TABLE_W=L"${PROJECT_SOURCE_DIR}/data/vi.json")

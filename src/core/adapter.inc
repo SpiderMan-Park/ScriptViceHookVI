@@ -44,6 +44,8 @@ static void VISE_CALL HostStep(void*,double){
     busyTick=true;
     ++g->frameNo;g->scriptTid=GetCurrentThreadId();
     t_inTickCallback=true;
+    g->messages.Drain(ResetDispatch);
+    g->menus.Drain(ResetDispatch);
     DrainGuestEvents();
     g->tickCallbacks.RunAfter(ResetDispatch);
     t_inTickCallback=false;

@@ -4,11 +4,24 @@ set(runtime_sources ${SHVI_DISTRIBUTION})
 list(FILTER runtime_sources INCLUDE REGEX "^src/.*[.]cpp$")
 list(REMOVE_ITEM runtime_sources src/core/core_main.cpp)
 add_library(runtime STATIC ${runtime_sources})
+# Localized MSVC include scanning may miss the shared frame layout.
+set_property(SOURCE ${runtime_sources} APPEND PROPERTY OBJECT_DEPENDS
+    "${PROJECT_SOURCE_DIR}/src/engine/draw.h"
+    "${PROJECT_SOURCE_DIR}/src/core/overlay_d3d12.h")
 target_include_directories(runtime PUBLIC src "${PROJECT_BINARY_DIR}/generated")
 target_link_libraries(runtime PUBLIC
     ScriptViceHookVI::sdk shvi_vise mh gui
-    shell32 d3d12 dxgi d3dcompiler windowscodecs ole32 user32 gdi32)
+    shell32 xinput xaudio2 d3d12 dxgi d3dcompiler windowscodecs ole32 user32 gdi32)
 target_compile_options(runtime PRIVATE /W4)
+set_property(SOURCE src/games/gta6/gta6_profile.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${PROJECT_SOURCE_DIR}/src/games/gta6/story_bindings.inc"
+    "${PROJECT_SOURCE_DIR}/src/games/gta6/vehicle_identity.inc"
+    "${PROJECT_SOURCE_DIR}/third_party/story/wallet.h"
+    "${PROJECT_SOURCE_DIR}/third_party/story/mission.h"
+    "${PROJECT_SOURCE_DIR}/third_party/story/inventory.inc"
+    "${PROJECT_SOURCE_DIR}/third_party/story/options.inc"
+    "${PROJECT_SOURCE_DIR}/third_party/story/scenes.inc"
+    "${PROJECT_SOURCE_DIR}/third_party/story/plate.inc")
 # Rebuild the catalog on localized toolchains where Ninja misses includes.
 set_property(SOURCE src/core/mount_service.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${PROJECT_SOURCE_DIR}/src/core/asset_folders.inc"

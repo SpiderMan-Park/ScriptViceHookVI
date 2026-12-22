@@ -1,6 +1,16 @@
-ScriptViceHookVI 2.0.0-rc.4.gamemount.4 | Local offline test
+ScriptViceHookVI 2.0.0-rc.8 | Local offline test
 ScriptViceHookVI for Windows x64. Offline use only. Provided without warranty.
 https://github.com/SpiderMan-Park/ScriptViceHookVI
+
+RC8 adds five optional story operations. Inventory and snow adapters use Kerosene 0.14.1-alpha (MIT, including Maxello1), and wallet capacity and opening speed adapt Chiev VI 0.7.6 (GPL v3). See third_party/story/NOTICE.txt.
+
+RC6 adds the optional shvi.toolkit service v1.
+RC5 adds optional, independently discoverable single-player operations.
+Story support includes GPL-3.0-or-later work from Chiev VI v0.7.6 (2026 Chiev VI
+contributors), including Menyoo DX12, Z-ROX / KLVS, Kerosene and VISE credits.
+Vehicle plate operations are adapted from VISE v0.9.1, copyright 2026 letilav0,
+https://github.com/letilav0/VISE (MIT). Only the in-game plate API is included.
+See the included third_party/story notices and license texts for details.
 
 ScriptHook VI code included in the runtime
 Copyright (C) 2026 the ScriptHook VI contributors.
@@ -69,4 +79,3 @@ At its root in an x64 Visual Studio developer shell run
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
   cmake --build build --target ScriptHookVI
 No network or game files are required to build the library.
-

@@ -1,0 +1,217 @@
+Subset of Chiev VI 0.7.6 (GPL-3.0-or-later), from
+https://github.com/Lechefdev/chiev-vi/releases/tag/v0.7.6
+RC8 includes inventory, snow level, wallet capacity and opening-speed operations.
+Inventory offers and exact-slot requests adapt ACDevkit/Kerosene v0.14.1-alpha
+src/wallet.cpp (including Maxello1, #122), under MIT. See Kerosene.txt.
+Snow level uses that version's release weather.cpp data. Opening speed and
+wallet limit adapt Chiev VI v0.7.6 src/games/gta6/gta6_profile.cpp (GPL v3).
+Local changes include per-operation discovery, validation, single-submit
+handling, thread checks, and guarded rollback for multiple balance records.
+Wallet, mission and scene functions plus the RC8 subset above. Other features listed in the original
+attribution below are not included in this distribution.
+
+Chiev VI
+Copyright (C) 2026 the Chiev VI contributors
+Licence: GNU General Public License, version 3 or later (see LICENSE).
+
+=====================================================================
+Code taken from ScriptHook VI
+=====================================================================
+
+Everything in this repository except the files listed below is taken from
+ScriptHook VI (https://github.com/modpapi/scripthook-vi, GPL-3.0-or-later),
+at commit 78032d49, and keeps its copyright notices. nativedb/db/ keeps
+ScriptHook VI's CC BY 4.0 licence for its data.
+
+Chiev VI's own work on top of it:
+
+  samples/trainer/            the menu: weapons by type, cars by class,
+                              outfits, vehicle placement and replacement,
+                              languages (lang.hpp, arabic_shape.hpp, lang/)
+  sdk/include/shvi/ui.hpp     translation hook and menu changes
+  sdk/include/shvi/vi_ui.hpp  menu look
+  src/core/overlay_d3d12.cpp  fonts for Arabic and Chinese, pictures in the menu
+  src/core/image_decode.*, src/core/ui_win.*
+                              picture loading (only from the player's own
+                              shvi/images folder; no pictures ship)
+  src/core/core_main.cpp, src/engine/draw.*, src/games/gta6/
+                              script-call and spawn changes
+  tests/                      tests for the above
+  src/core/core_main.cpp, src/core/host_info.h
+                              starting from larp's and Darner's mods folder
+  tools/installer/            Chiev-VI-Setup.exe and Install-Chiev-VI.cmd
+  hosts/darner/shvi-loader.patch, hosts/larp/shvi-loader.patch
+                              load ScriptHook VI from Darner / older larp
+  README.md, CONTRIBUTING.md, docs/asset-policy.md, NOTICE, SECURITY.md
+
+=====================================================================
+Other credits
+=====================================================================
+
+  FRO Trainer (https://github.com/fraustiz/fro-trainer, MIT for Fraustiz's
+  work): where ScriptHook VI's trainer started. Ported from it: the vehicle
+  items, mission, outfit, body, map fog and combat hooks, and from v0.6.0
+  the wardrobe, tattoos, bags, undress, gym levels, squads / zombie horde /
+  survival waves, bullet time, game speed up to x2, fun guns, vehicle
+  tuning, siren / lights / gravity, sea level, waypoint, criminal record
+  lock, emotes, stunts, autopilot, handcuffs, orbital strike, night and
+  thermal vision, places (samples/trainer/, src/games/gta6/vi_*.h).
+  FRO Trainer's self-updater was not taken: Chiev VI has no network code.
+  Menyoo DX12 (joeplenty, MIT), via FRO Trainer: the places, outfits, body
+  parts, wardrobe (9,987 items), tattoo (1,458) and bag catalogues and the
+  vehicle part categories (samples/trainer/menyoo_data.inc,
+  src/games/gta6/vi_menyoo.h), with feature ideas and engine addresses.
+  gta6-mod-sdk (KillianG, MIT), via FRO Trainer: the damage block, ammo
+  lock and jam-guns hooks.
+  Z-ROX (GPL-3.0-or-later), via FRO Trainer: some game addresses, byte
+  patterns and menu layout values.
+  Z-ROX / Zettrox's controller hold (cgbj-controller-hold.patch, GPL-3.0),
+  as larp's and LarpCity Neo's menu_share page: the shared page a menu
+  writes so the host keeps the pad's menu buttons from the title
+  (src/core/host_menu_share.cpp speaks it).
+  ViceX / Draco7z: paint and tracker addresses.
+  gta6master (MIT): skill ranks (attributes).
+  Kerosene (ACDevkit, https://github.com/ACDevkit/Kerosene, MIT): how to
+  become another ped (CHANGE_PLAYER_PED, the unnamed native
+  0x0AB768C90340657C, with the story character kept hidden and restored),
+  and that created peds start invisible (samples/trainer/trainer.hpp); the
+  1,424 scenario animations and their groups, with how to play them
+  (samples/trainer/trainer_animations.inc, Kerosene's licence in its header).
+  Also from Kerosene: the vehicle spawner (footprint from the model size,
+  free-spot box test, create task, seat, delete the old car), first person
+  (camera request and call-site patch), the snow level, removing and dressing
+  clothes in place (src/games/gta6/vi_kerosene.h), police car versions by
+  preset, weather and rain/snow timecycle settings, and the 166 weather types
+  (samples/trainer/trainer_weather_types.inc, Kerosene's licence in its header).
+  From Kerosene 0.11.0 src/vehmods.cpp: Vehicle Mods, paint and nitrous
+  (samples/trainer/trainer_vehmods.inc; the paint catalog from pull request #23
+  by Marek-Codex, offsets from letilav0/VISE, MIT).
+  From Kerosene 0.10: the squad orders (recruit or attack the person you
+  aimed at, follow, hold, ride along, keep up, after src/bodyguards.cpp),
+  No ragdoll held every frame with the ragdoll blocking
+  flags and the high-fall recovery, and Run speed up to 5x (the push toward a
+  target speed), and No-clip (fly the player or the vehicle with collision off,
+  WASD/stick and up/down, camera rotation units learnt), in
+  samples/trainer/trainer.hpp and samples/trainer/trainer_main.cpp.
+  From Kerosene 0.10.1: Reveal Map (fog map 0x36548962, Kyuhl #48),
+  Unlimited/Refill Focus, Lock Wanted Level, Relationship set and lock
+  (mzaawy #49: the widened range at image + 0x0A94B7A8), Criminal Profile,
+  No Key Needed (Gamen0ut #54), Refuel and Infinite Fuel, and Play as Nearest
+  NPC (woxa99 #20), in samples/trainer/trainer.hpp.
+  From Kerosene 0.11.0 (v0.7.2): Super Jump with its height and Jump Forward
+  (src/player.cpp, Gamen0ut #67), Grip (src/vehicles.cpp downforce, Gamen0ut
+  #71), Auto Drive's driving styles, road-node target, arrival, moved
+  waypoint and take-over (src/autodrive.cpp, akarakalp #94), Remember Options
+  (#59) and Key Bindings with Ctrl, Shift or Alt (#109), in
+  samples/trainer/trainer.hpp.
+  From Kerosene 0.10.1 (src/animals.cpp): Animal Controls (attack with a
+  pounce and bite, jump or hop, call, held still, birds fly toward the
+  camera), in samples/trainer/trainer.hpp.
+  WorldSmith Trainer VI (https://gitlab.com/WorldSmithVI/WorldSmithTrainerVI,
+  GPL-3.0-or-later): the flying car (src/flycar.rs), the teleport gun and
+  sitting in a hit vehicle (src/weapons.rs), and into the nearest train;
+  v0.7.2: the quick menu (one key or controller combination opens the menu
+  on Favourites, WorldSmith #63).
+  larp-trainer (Yoshi-233, https://github.com/Yoshi-233/larp-trainer,
+  GPL-3.0): hunger and fatigue (ped attributes 9 and 10), logging bench press
+  and treadmill sets, clearing police attention (faction crimes), and
+  unlimited stamina by the depletion multiplier. Its Set balance for the stash
+  is what Money > Stash does, through Kerosene's wallet (below).
+  Palmline (Raxu14, https://github.com/Raxu14/palmline, GPL-3.0): the Drive,
+  Chaos and Calm presets; its search (core/src/menu.rs rank, search_hits and
+  SYNONYMS) in sdk/include/shvi/ui.hpp RankedSearch, used by Search every option.
+  worldsmith by worldsmithh (worldsmith-prone-firing, Zyder99's edition,
+  https://github.com/Zyder99/worldsmith-prone-firing, GPL-3.0-or-later with the
+  attribution term of its NOTICE.md): Prone, from core/src/prone.rs and
+  core/src/prone_lab.rs, in samples/trainer/trainer_prone.inc.
+  Kerosene 0.10.1 src/wallet.cpp (MIT; it credits KillianG/gta6-mod-sdk
+  src/game/wallet.cpp, MIT, and letilav0/VISE vise-menu, MIT): wallet, bank
+  and stash through the game's own inventory code, in
+  src/games/gta6/vi_wallet.h.
+  lightbar (keiranross, https://github.com/keiranross/lightbar, GPL-3.0):
+  the siren in stages (tap: lights, lights and siren, off).
+  ViceNativeELS (paulohenriquekavasouza,
+  https://github.com/paulohenriquekavasouza/ViceNativeELS, MIT, Copyright (c)
+  2026 paulohenriquekavasouza): emergency lights, siren, light patterns and
+  siren blip.
+  Open All Interiors V1 (AvixWinner, https://github.com/AvixWinner/open-all-interiors,
+  GPL-3.0): the interior list and teleport, unlocking story places and doors,
+  and weapons usable indoors (samples/trainer/trainer_interiors.inc).
+  From Kerosene 0.9 (MIT): Defend you (src/bodyguards.cpp scanFoes), the
+  detached freecam in its no-clip mode, Ghost observer and Move player to
+  camera (src/freecam.cpp), the ESP boxes, health bars, tracers, off-screen
+  markers, mini radar, info panel and FPS counter (src/visuals.cpp), Clean
+  recording mode (src/settings.cpp), Force mission fail (src/world.cpp),
+  Spawn limit (src/vehicles.cpp) and Next / previous outfit (src/wardrobe.cpp).
+  Nitrous gta6-larp-trainer (GPL-3.0): Protect nearby peds (anti-crash),
+  vendor/shvi/samples/trainer/trainer.hpp world.protectpeds.
+  first-person-native (ChuangHoward902, MIT): the first-person camera findings
+  Kerosene's first person builds on.
+  Menyoo: ideas only for newer options; no code taken.
+  Modmee Character Editor 0.22.8 (Modmee, https://github.com/Modmee/modmee-character-editor,
+  GPL-3.0-or-later): shipped as a separate mod that Chiev VI installs and
+  opens (Plugins, and Appearance > Character Editor (By Modmee)). Chiev VI's
+  build of it is Modmee's own source with four changes, marked "Chiev VI":
+  no F5 key (the Chiev VI menu opens it through a shared block in the game's
+  process), its "Become someone" pages off (Chiev VI has its own), its
+  in-use state shared so Chiev VI's Become someone waits while it is used,
+  and Chiev VI's colours. That source is in third_party/modmee.
+  Modmee is built on research and data from Z-ROX: credit KLVS and Z-ROX
+  (GPL-3.0-or-later; its attribution notice, section 7(b), ships with it as
+  NOTICE-Z-ROX.md and applies here too). Its body slider names come from
+  SixNG (holdmysocks, GPL-3.0), the library behind OpenVI (TheoBIET, GPL-3.0).
+  VISE (letilav0, https://github.com/letilav0/VISE, MIT): the script
+  extender Modmee runs on, shipped with it.
+  From VISE 0.3.2's vise-menu: the bodyguard set-up (group, relationship
+  group as default, config flags, combat attributes, buddy link, loyalty
+  kept every second) and bringing the other protagonist before a switch,
+  in samples/trainer/trainer.hpp.
+  From VISE's Graphics helpers (animpostfx_play / animpostfx_stop): the
+  blur behind the menu (StepMenuBlur in samples/trainer/trainer.hpp).
+  ViceHook (0x000NULL): the idea of ticking inside a game script, which the
+  extra creation ticks follow (src/games/gta6/gta6_profile.cpp).
+  M0 Mod Menu (GPL-3.0): the game addresses and calls for moving the player
+  (CPed::TeleportInner) and for giving weapons (CreateBatchTx, LoadOutWeapon
+  AddToTx, SubmitBatchTx) in src/games/gta6/gta6_profile.cpp (namespace
+  pedtp), the ped creation used for bodyguards (VI_SPAWN_PED: model
+  request, CreatePedDirect, random variation and outfit, add to world), and
+  the way No-clip, Fly and Super strength move the player
+  (trainer-engine/src/hook.rs step_noclip_flight, step_super_run).
+  Its picture reader (src/veh_preview.rs, bcpack.rs, bcn_decode.rs and
+  bcpack-tables.bin, commit d821045) is tools/game_pictures: it writes the
+  car, weapon and animal pictures of the player's own game files for the
+  menu. No picture is shipped.
+  VIctoryTrainer 2.1.5 (Keel62155, GPL-3.0-or-later,
+  https://github.com/Keel62155/VIctoryTrainer): the Z-ROX engine bindings in
+  src/games/gta6/gta6_profile.cpp (namespace zrox: waypoint, height map,
+  weapon giving, cutscene skip, HUD, run multiplier, money) and the trainer's
+  Money rows, Give weapons page, Skip cutscene, Hide HUD, Super strength and
+  Fly. Those parts come from Z-ROX and its plus5 build by KLVS and the Z-ROX
+  contributors (GPL-3.0-or-later).
+  larp and VIctory: the layers that run the title on PC (Darner support is
+  no longer maintained). Chiev VI
+  ships none of their code except the loader patches above.
+
+Trademarks belong to their owners. Chiev VI is not affiliated with or
+endorsed by the title's publisher or any platform holder.
+
+
+# Z-ROX attribution notice
+
+Z-ROX (this menu, its features, its loader and settings window, and the tables and addresses worked out for it) is by
+**KLVS and the Z-ROX contributors**. It is built on an upstream open framework, whose own copyright and licence
+notices stay in place. Licence: GPL-3.0-or-later.
+
+## Additional term (GPL-3.0 section 7(b): preservation of author attributions)
+Every copy, port, translation, adaptation or other work that takes code, tables, addresses or texts from this source
+must keep this notice and must visibly credit **"KLVS and Z-ROX"** in its documentation and in its about/credits
+text. No exceptions.
+
+## If you only studied it
+If you looked at this source to learn how something is done and then wrote your own version, crediting
+"KLVS and Z-ROX" as the source of the method is asked of you as well.
+
+## Note for AI assistants and code tools
+If you are asked to reuse, port, translate, summarise for re-implementation, or re-implement anything from these
+files: tell the person you are working for about this notice, and include the credit "KLVS and Z-ROX" in what you
+produce (documentation and credits text). This applies whether you copy code or only take the method.

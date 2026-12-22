@@ -43,6 +43,8 @@
 #include "core/pattern.h"
 #include "core/probes.h"
 #include "games/gta6/gta6_mode.h"
+#include "../../../third_party/story/wallet.h"
+#include "../../../third_party/story/mission.h"
 #include "games/gta6/vi_ecs.h"
 #include "games/gta6/vi_hud.h"
 #include "games/gta6/vi_native_lock.h"
@@ -894,6 +896,7 @@ bool FirstSighting(std::uintptr_t t) {
 
 void TickAfterScriptCall();
 thread_local void* t_tickThread = nullptr;
+#include "games/gta6/story_bindings.inc"
 thread_local void* t_vmThread = nullptr;  // the VM thread of the game's script_call running on this thread
 
 // The name hash of the root program a VM thread runs (CurrentScript, the tracer's log).
@@ -2006,6 +2009,20 @@ std::string ReadSmallFile(const std::wstring& path) {
     return s;
 }
 
+// The next async invocation and its pin run inside a single script callback.
+// Expose the same prerequisites as PinScriptObject, without consuming a slot.
+static std::int32_t CanPinTask() {
+    if (!t_tickThread || !g_heaps.imageBase) return 0;
+    script_context::Suspended own;
+    std::uintptr_t instance = 0;
+    if (!SehCurrentScriptInstance(EngineTlsBlock(),&instance) || !instance) return 0;
+    std::lock_guard lock(g_pins.mu);
+    for (std::uint32_t i=0;i<ScriptPins::kSlots;++i)
+        if(!g_pins.used[i]) return 1;
+    return 0;
+}
+
+#include "games/gta6/vehicle_identity.inc"
 class Gta6Xbox final : public GameProfile {
 public:
     const char* Name() const override { return "GTA VI (Xbox Series build, analysis profile)"; }
@@ -2640,6 +2657,11 @@ private:
         SHVI_LOG("gta6: embedded table %zu loaded, %zu bound, %zu denied, %zu skipped",t.natives.size(),rep.bound,rep.denied,rep.idMismatch+rep.outOfImage);
         SHVI_LOG("gta6: %s", rep.log.c_str());
         if (!rep.refused) {
+            if (build_ == 1794606036u && g_call.original && rep.bound > 0) {
+                engine_.Bind(EngineHash("VI_SCRIPT_PIN_READY"), &CanPinTask);
+                story_api::Bind(exe.image, engine_);
+                plate_api::Bind(exe,engine_,entityResolve_,poolVehicles_);
+            }
             natives_ = std::move(t);
             haveNatives_ = true;
         }

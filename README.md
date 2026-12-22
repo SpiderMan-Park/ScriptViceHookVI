@@ -4,6 +4,14 @@
 
 ScriptViceHookVI loads native `.asi` plugins for **GTA VI offline story mode** on Windows x64. On Larp it can also load supported loose game assets. The runtime ships as one DLL. Choose your own mods.
 
+## Local RC8 build
+
+Five individually discoverable story operations extend the existing ABI. Opening speed, wallet capacity, snow level, parent-specific inventory slot queries and single-item delivery are optional. This build has no trainer dependency. See [story.h](sdk/include/shvi/story.h).
+
+The local 2.0.0-rc.8 candidate keeps ABI 1.18. It adds an [optional toolkit](sdk/include/shvi/toolkit.h) for per-key input, entity creation, weapon grants, vehicle plate text and tagged subtitles. [Service contract](docs/SDK.md) · [RC5 story services](docs/RC5.md). Public links below still refer to GameMount.4.
+
+RC7 adds independent plugin pages, game controls, inventory and story helpers, overlay primitives, dynamic textures and local WAV sound. See [the SDK contract](docs/SDK.md#rc7-services) for limits.
+
 ## Download GameMount.4
 
 | For | Download | Contents |

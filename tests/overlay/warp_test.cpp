@@ -233,10 +233,21 @@ struct ImageDraw {
 std::vector<ImageDraw> g_images;
 shvi::draw::DrawList* g_list = nullptr;
 bool g_ticking = true;
+bool g_shapes=false;
 void Tick() {
     if (!g_ticking || !g_list) return;
     g_list->AddRect(0.25f, 0.25f, 0.5f, 0.5f, 0xFF0000FFu);
     for (const ImageDraw& i : g_images) g_list->AddImage(i.id, i.x, i.y, i.w, i.h, i.rgba);
+    if(g_shapes){
+        using Item=shvi::draw::Item;
+        Item clip;clip.kind=Item::Kind::ClipPush;clip.w=.5f;clip.h=1.f;
+        g_list->AddShape(clip);
+        Item polygon;polygon.kind=Item::Kind::Polygon;polygon.points={.25f,.25f,.75f,.25f,.75f,.75f,.25f,.75f};
+        polygon.rgba=0x00ff00ff;g_list->AddShape(polygon);
+        clip.kind=Item::Kind::ClipPop;g_list->AddShape(clip);
+        Item line;line.kind=Item::Kind::Line;line.x=.25f;line.y=.5f;line.w=.75f;line.h=.5f;
+        line.rgba=0xffffffff;line.scale=.04f;g_list->AddShape(line);
+    }
     g_list->Publish();
 }
 
@@ -326,6 +337,23 @@ int ImageMode() {
     centre = ReadPixel(320, 180);
     if (!IsColor(centre, 255, 0, 0, 255)) PrintPixel("centre after free", centre);
     CHECK(IsColor(centre, 255, 0, 0, 255));
+
+    g_shapes=true;
+    if(int rc=Frames(2))return rc;
+    CHECK(IsColor(ReadPixel(200,150),0,255,0,255));
+    CHECK(IsColor(ReadPixel(400,150),255,0,0,255));
+    CHECK(IsColor(ReadPixel(400,180),255,255,255,255));
+    g_shapes=false;
+    const std::uint32_t yellow=0xFFFFFF00,cyan=0xFF00FFFF;
+    const auto pixelId=ov::Pixels(owner,0,&yellow,1,1);
+    CHECK(pixelId&&!ov::Pixels(nullptr,pixelId,&cyan,1,1)&&!ov::Pixels(owner,pixelId,&cyan,-1,1));
+    g_images={{pixelId,0.25f,0.25f,0.5f,0.5f,0xFFFFFFFFu}};
+    if(int rc=Frames(2))return rc;
+    CHECK(IsColor(ReadPixel(320,180),255,255,0,255));
+    CHECK(ov::Pixels(owner,pixelId,&cyan,1,1)==pixelId);
+    if(int rc=Frames(2))return rc;
+    CHECK(IsColor(ReadPixel(320,180),0,255,255,255));
+    CHECK(!ov::FreeImage(&n,pixelId)&&ov::FreeImage(owner,pixelId)&&!ov::TextureExists(pixelId));
 
     // Loaded again (a reload): a new id, decoded again into a free slot.
     const std::uint32_t again = ov::TextureAdd(img, owner);

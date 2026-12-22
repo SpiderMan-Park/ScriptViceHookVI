@@ -3,6 +3,7 @@
 // native handlers, a fake clock and a fake shvi_api table.
 #include <cmath>
 #include "core/callbacks.h"
+#include "core/plugin_messages.h"
 #include "core/crossmap.h"
 #include "core/denylist.h"
 #include "core/engine_call.h"
@@ -923,6 +924,20 @@ TEST(input_block_collects_a_tick_and_holds_it_until_the_next) {
     CHECK(!s.Blocks(input::kBlockKeyboard, t + 20) && s.Blocks(input::kBlockPadNav, t + 20));
     s.Publish(t + 33);  // a tick where nobody asked: the block ends
     CHECK(!s.Blocks(input::kBlockPadNav, t + 34));
+}
+
+TEST(input_keys_are_independent_and_lapse) {
+    input::BlockState s;
+    CHECK(!s.RequestKey(-1)&&!s.RequestKey(0)&&!s.RequestKey(256));
+    CHECK(s.RequestKey(9)&&s.RequestKey(37)&&s.RequestKey(255));
+    CHECK(!s.BlocksKey(9,1000));
+    s.Publish(1000);
+    CHECK(s.BlocksKey(9,1000)&&s.BlocksKey(37,1001)&&s.BlocksKey(255,1001));
+    for (const char c : std::string("WASD")) CHECK(!s.BlocksKey(c,1001));
+    CHECK(!s.BlocksKey(37,1500));
+    s.Publish(1600); CHECK(!s.BlocksKey(9,1601));
+    s.Request(input::kBlockKeyboard); s.Publish(1700); CHECK(s.BlocksKey('W',1701));
+    s.Clear(); CHECK(!s.BlocksKey('W',1701));
 }
 
 TEST(input_block_lapses_when_ticks_stop) {
@@ -3012,4 +3027,36 @@ TEST(invoker_cut_off_follows_the_crossmap_and_logs_once) {
     const char* line = "native 0x0000000000000006 faulted 3 calls in a row: cut off";
     auto first = text.find(line);
     CHECK(first != std::string::npos && text.find(line, first + 1) == std::string::npos);
+}
+
+TEST(plugin_messages_defer_recursive_delivery_and_detach) {
+    shvi::PluginMessages queue;
+    struct Context {shvi::PluginMessages* bus; int calls=0; int token=0; bool valid=true;} first{&queue}, second{&queue};
+    auto receive=[](const char* topic,const char* body,void* data){
+        auto& c=*static_cast<Context*>(data);
+        ++c.calls;
+        if(c.token){
+            c.valid=!std::strcmp(topic,"test.one")&&!std::strcmp(body,"hello");
+            c.bus->Unsubscribe(c.token);
+            c.bus->Emit("test.two","later");
+        }
+    };
+    first.token=queue.Subscribe(&first,"test.one",receive,&first);
+    CHECK(first.token>0 && !queue.Subscribe(&first,"invalid topic",receive,&first));
+    CHECK(queue.Subscribe(&second,"*",receive,&second)>0);
+    char content[]="hello";
+    CHECK(queue.Emit("test.one",content));
+    content[0]='?';
+    CHECK(!queue.Emit("*","") && !queue.Emit("bad","\xFF") && !queue.Emit("large",std::string(32769,'x').c_str()));
+    queue.Drain(nullptr);
+    CHECK(first.valid && first.calls==1 && second.calls==1);
+    queue.Drain(nullptr);
+    CHECK(first.calls==1 && second.calls==2);
+    for(int i=0;i<64;++i)CHECK(queue.Emit("test.one","ok"));
+    CHECK(!queue.Emit("test.one","overflow"));
+    queue.Drain(nullptr);
+    CHECK(second.calls==10);
+    queue.RemoveOwner(&second);
+    queue.Drain(nullptr);
+    CHECK(second.calls==10);
 }

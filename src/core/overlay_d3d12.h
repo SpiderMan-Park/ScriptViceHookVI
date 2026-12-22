@@ -90,6 +90,9 @@ inline constexpr std::uint32_t kTextureSlots = 448;     // SRVs for textures, be
 // owner and path give the same id while it lives.
 std::uint32_t TextureAdd(const std::wstring& path, void* owner);
 bool TextureExists(std::uint32_t id);
+std::uint32_t Pixels(void* owner,std::uint32_t id,const std::uint32_t* bgra,int width,int height);
+bool ImageSize(std::uint32_t id,int& width,int& height);
+bool FreeImage(void* owner,std::uint32_t id);
 // Any thread. Drops every texture of owner (plugin unload).
 void TextureFreeOwner(void* owner);
 // Where texture_load looks for a file: a relative path is relative to the folder of moduleFile (the

@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 namespace shvi::draw {
 
@@ -31,7 +32,7 @@ inline constexpr int kFontRegular = 0, kFontBold = 1, kFontDisplay = 2, kFontCou
 struct Item {
     // Image (ABI 1.11 draw_image): a texture the platform's renderer owns, tinted by rgba. h <= 0 keeps the
     // image's aspect ratio: only the renderer knows its size. A renderer without textures skips it.
-    enum class Kind : std::uint8_t { Rect, Text, Image } kind = Kind::Rect;
+    enum class Kind : std::uint8_t { Rect, Text, Image, Line, Polygon, ClipPush, ClipPop } kind = Kind::Rect;
     float x = 0, y = 0, w = 0, h = 0;  // normalised 0..1, top-left (text: anchor per align, top of line)
     std::uint32_t rgba = 0;            // 0xRRGGBBAA
     std::uint32_t texture = 0;         // Image: the renderer's texture id
@@ -39,6 +40,8 @@ struct Item {
     int align = 0;                     // 0 left, 1 centre, 2 right
     int font = kFontRegular;
     std::string text;
+    std::vector<float> points;
+    float u0=0,v0=0,u1=1,v1=1;
 };
 using Frame = std::vector<Item>;
 
@@ -51,6 +54,7 @@ public:
     void AddText(std::string_view text, float x, float y, float scale, std::uint32_t rgba, int align,
                  int font = kFontRegular);
     void AddImage(std::uint32_t texture, float x, float y, float w, float h, std::uint32_t rgba);
+    void AddShape(Item item) { if(back_.size()<8192)back_.push_back(std::move(item)); }
     void Publish();  // back -> front, back cleared
     void Clear();    // publish an empty frame and drop pending back items
     std::size_t Pending() const { return back_.size(); }

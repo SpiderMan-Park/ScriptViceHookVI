@@ -18,7 +18,7 @@ static const char* SessionHost() noexcept {
 static void PrepareServices() {
     const auto build = ApiGameBuild();
     auto& caps = g->capabilities;
-    caps = {"script_tick", "diagnostics", "claims"};
+    caps = {"script_tick", "diagnostics", "claims", "messages"};
     caps.emplace_back(std::string("host.") + SessionHost());
     if (!g->adapter && !g->portable && g->family != runner::Family::None)
         caps.emplace_back("host.integrated");

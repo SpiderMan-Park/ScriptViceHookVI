@@ -24,7 +24,7 @@ constexpr WORD kPadNavButtons = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOW
 
 bool Blocked(std::uint32_t flag) { return g_state.Blocks(flag, GetTickCount64()); }
 
-SHORT WINAPI HookKey(int vk) { return Blocked(kBlockKeyboard) ? 0 : g_key(vk); }
+SHORT WINAPI HookKey(int vk) { return g_state.BlocksKey(vk,GetTickCount64()) ? 0 : g_key(vk); }
 
 // One detour per hooked XInput function (several DLLs, and XInputGetStateEx at ordinal 100, which
 // fills the same XINPUT_STATE): each needs its own original.

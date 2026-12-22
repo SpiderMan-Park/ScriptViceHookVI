@@ -4,6 +4,14 @@
 
 ScriptViceHookVI 为 Windows x64 上的 **GTA VI 离线剧情模式**加载原生 `.asi` 插件，也支持在 Larp 上直接加载部分游戏资源。玩家包只有一个 DLL，模组按需另装。
 
+## 本地 RC8 候选版
+
+新增开场快进、现金上限、积雪强度、库存部件槽位查询和指定槽位提交五个可选调用。插件按需查询，钩子单独运行。详见 [story.h](sdk/include/shvi/story.h)。
+
+2.0.0-rc.8 保留 ABI 1.18。新增[可选工具接口](sdk/include/shvi/toolkit.h)，支持按键单独拦截、生成车辆和物件、发放武器、车牌文字和带编号的字幕。[接口说明](docs/SDK.md) · [RC5 剧情接口](docs/RC5.zh-CN.md)。下方链接仍指向此前发布的 GameMount.4。
+
+RC7 增加插件页面、手柄和鼠标、物品和账户操作、绘图、动态纹理与本地 WAV 音效。可用范围见 [SDK 接口说明](docs/SDK.md#rc7-services)。
+
 ## 下载 GameMount.4
 
 | 适用人群 | 下载 | 包内内容 |

@@ -9,6 +9,11 @@
 #include <windows.h>
 #include <shvi/shvi.h>
 #include <shvi/services.h>
+#include <shvi/toolkit.h>
+#include <shvi/controls.h>
+#include <shvi/canvas.h>
+#include <shvi/sound.h>
+#include <shvi/menu.h>
 #include <shvi/game_mount.h>
 #include "build_version.h"
 #include <string_view>
@@ -178,7 +183,7 @@ bool checkExports(HMODULE dll) {
         "shviModsDir", "shviNativeExists", "shviRejectedPlugins", "shviStaticPtr",
         "shviStaticSlot", "shviVersion", "shvi_get_api", "showNotification", "spawnPed",
         "vise_plugin_init", "vise_plugin_shutdown", "worldGetAllObjects", "worldGetAllPeds",
-        "worldGetAllVehicles", "shvi_query_service"
+        "worldGetAllVehicles", "eventSubscribe", "eventUnsubscribe", "eventEmit", "getHookFeature", "hudSubtitle", "hudSubtitleClear", "getHookVersion", "getHookBuild", "getLayerName", "getGameBuildName", "blockGameKey", "worldGetAll", "spawnVehicle", "spawnObject", "giveWeapon", "vehiclePlateGet", "vehiclePlateSet", "shvi_query_service"
     };
     for (auto name : names) {
         if (!GetProcAddress(dll, name)) {
@@ -206,6 +211,38 @@ bool checkExports(HMODULE dll) {
 bool verify(HMODULE dll) {
     const auto query = std::bit_cast<shvi_query_service_fn>(GetProcAddress(dll,"shvi_query_service"));
     CHECK(query && !query(SHVI_GAME_MOUNT_SERVICE,2));
+    CHECK(!query(SHVI_TOOLKIT_SERVICE,2));
+    CHECK(!query(SHVI_MENU_SERVICE,2)&&!query(SHVI_CONTROLS_SERVICE,2));
+    auto sound=static_cast<const shvi_sound_v1*>(query(SHVI_SOUND_SERVICE,1));
+    CHECK(sound&&sound->size==sizeof(*sound)&&!query(SHVI_SOUND_SERVICE,2));
+    CHECK(!sound->play(nullptr,1,0)&&!sound->stop(-1)&&!sound->volume(1,0));
+    auto canvas=static_cast<const shvi_canvas_v1*>(query(SHVI_CANVAS_SERVICE,1));
+    CHECK(canvas&&canvas->size==sizeof(*canvas)&&!query(SHVI_CANVAS_SERVICE,2));
+    CHECK(!canvas->pixels(nullptr,0,0)&&!canvas->update(42,nullptr,0,0));
+    auto menus=static_cast<const shvi_menu_v1*>(query(SHVI_MENU_SERVICE,1));
+    auto controls=static_cast<const shvi_controls_v1*>(query(SHVI_CONTROLS_SERVICE,1));
+    CHECK(menus&&controls&&menus->size==sizeof(*menus)&&controls->size==sizeof(*controls));
+    CHECK(!menus->page_add(nullptr,"sample")&&menus->item_add(0,nullptr)==-1&&!menus->list(nullptr,0));
+    CHECK(!menus->take_open()&&!menus->use(1,0,0)&&!menus->page_open(1));
+    CHECK(controls->money_get(0)<0&&!controls->money_add(1,25));
+    CHECK(controls->item_count({},123)<0&&!controls->give_item({},1,2));
+    shvi_mouse_v1 cursor{};shvi_pad_v1 pad{};
+    CHECK(!controls->mouse(&cursor)&&!controls->pad(&pad)&&!controls->pad_kind());
+    char idleKey[12]{};CHECK(!controls->key_text(0,idleKey,12));
+    const auto* tk=static_cast<const shvi_toolkit_v1*>(query(SHVI_TOOLKIT_SERVICE,1));
+    CHECK(tk && tk->size==sizeof(*tk) && tk->abi_major==1 && tk->version()==0x20000);
+    char buf[64]{};
+    CHECK(tk->version_text(buf,64)>0 && std::string_view(buf)==shvi::build::version);
+    CHECK(tk->version_text(buf,1)==0 && !buf[0]);
+    CHECK(tk->block_key(-1)==SHVI_E_INVALID_ARG && tk->block_key(13)!=SHVI_OK);
+    CHECK(tk->feature("getHookBuild")==1 && tk->feature("spawnVehicle")==0);
+    CHECK(tk->feature("madeUp")==-1 && !tk->subtitle_tagged("idle",1000) && !tk->clear_tagged(1));
+    CHECK(!tk->emit("idle","{}") && !tk->subscribe(nullptr,"*",nullptr,nullptr) && !tk->unsubscribe(1));
+    CHECK(tk->enumerate(-1,nullptr,0)==SHVI_E_INVALID_ARG);
+    shvi_entity_ref example{1,2};
+    CHECK(!tk->vehicle_create(0,{},0,&example) && !example.lo && !example.hi);
+    CHECK(!tk->object_create(1,{},&example) && !tk->give_weapon({},1));
+    CHECK(!tk->plate_get({},buf,64) && !buf[0] && !tk->plate_set({},"a"));
     const auto* gm = static_cast<const shvi_game_mount_v1*>(query(SHVI_GAME_MOUNT_SERVICE,1));
     CHECK(gm && gm->size==sizeof(*gm) && gm->abi_major==1 && gm->abi_minor==0);
     CHECK(gm->summary && gm->summary(nullptr)==SHVI_E_INVALID_ARG);
