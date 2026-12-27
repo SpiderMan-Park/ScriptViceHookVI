@@ -478,6 +478,16 @@ typedef int  (*shvi_plugin_load_fn)(const shvi_api* api);
    without unwinding their stacks. Natives can't be called from it. */
 typedef void (*shvi_plugin_unload_fn)(void);
 
+/* Optional C export: shvi_plugin_script_cleanup(void). The native host
+   calls it once before shvi_plugin_unload on a supported, ready owner tick
+   when an active SHVI plugin is removed or replaced by the hot reloader.
+   Use only synchronous calls to restore state this module owns. No WAIT,
+   asynchronous work, new registrations or exceptions. Keep state in the
+   module, never in a suspended fiber. Ordinary unload remains native-free.
+   No callback on failed initialization, unsupported hosts, process exit,
+   a latched guard, or if there is no further eligible game tick. */
+typedef void (*shvi_plugin_script_cleanup_fn)(void);
+
 /* Helpers -------------------------------------------------------------- */
 SHVI_INLINE uint64_t shvi_f2u(float f)   { uint32_t b; memcpy(&b, &f, 4); return b; }
 SHVI_INLINE float    shvi_u2f(uint64_t u){ uint32_t b = (uint32_t)u; float f; memcpy(&f, &b, 4); return f; }

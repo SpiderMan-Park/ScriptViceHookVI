@@ -1,0 +1,4 @@
+{
+  "id":"test.canvas", "version":"1.0.0", "api":"shvi", "minAbi":"1.18",
+  "gameBuild":1794606036, "capabilities":["host.vicehook","script_tick","canvas","keyboard","claims","natives","entities"]
+}

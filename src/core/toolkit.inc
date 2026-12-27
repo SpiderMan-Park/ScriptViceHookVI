@@ -28,6 +28,7 @@ static bool allowed(){
         !g->portable&&!g->adapter&&ApiGameBuild()==1794606036u;
 }
 static int block(int vk){
+    if(vice_backend_input::active())return vice_backend_input::blockKey(vk);
     if(vk<1||vk>255)return SHVI_E_INVALID_ARG;
     if(!CanDispatch())return SHVI_E_NOT_READY;
     if(!(input::Supported()&input::kBlockKeyboard))return SHVI_E_UNSUPPORTED;
@@ -139,18 +140,37 @@ SHVIX int spawnVehicle(uint64_t key,shvi_position_v1 p,float heading,shvi_entity
 SHVIX int spawnObject(uint64_t key,shvi_position_v1 p,shvi_entity_ref* out){
     return toolkit::create(false,key,p,0,out);
 }
-SHVIX int giveWeapon(shvi_entity_ref p,uint32_t key){
-    using namespace toolkit;
-    if(!valid(p)||!key||!allowed()||!yes("IS_ENTITY_A_PED",{p.lo,p.hi})||!yes("IS_WEAPON_VALID",{key})||!yes("DOES_ENTITY_EXIST",{p.lo,p.hi}))return 0;
-    if(yes("IS_PED_CARRYING_WEAPON",{p.lo,p.hi,key}))return 1;
-    const U args[]={p.lo,p.hi,0,0,key,0xFFFFFFFF00000001ull,0xE4DF46D500000000ull,0,0};
-    auto end=GetTickCount64()+5000;
-    if(!waitTask("VI_GIVE_ITEM_TO_PED_ASYNC",0xB160382E3F59FF92ull,args,9,end))return 0;
-    do{
-        if(yes("IS_PED_CARRYING_WEAPON",{p.lo,p.hi,key}))return 1;
+SHVIX int itemCount(shvi_entity_ref p,uint32_t id);
+namespace toolkit {
+static bool heldWeapon(Ref p,uint32_t key,bool& held) {
+    U bits{};
+    if(!call("HAS_PED_GOT_WEAPON",{p.lo,p.hi,key,0,0},bits))return false;
+    held=(bits&255u)!=0;
+    return true;
+}
+static int issueItem(Ref p,uint32_t key,int amount,bool weapon) {
+    if(!allowed()||!valid(p)||!key||amount<1||amount>65535||
+       !yes("DOES_ENTITY_EXIST",{p.lo,p.hi})||!yes("IS_ENTITY_A_PED",{p.lo,p.hi})||
+       !(weapon?yes("IS_WEAPON_VALID",{key}):yes("_ITEMDATABASE_IS_KEY_VALID",{key,0})))return 0;
+    const int before=itemCount(p,key);
+    bool had=false;
+    if(!heldWeapon(p,key,had)||(!weapon && (before<0||before>INT_MAX-amount)))return 0;
+    if(weapon&&had)return 1;
+    const auto request=vice_values::grant(p.lo,p.hi,key,amount,weapon);
+    const auto end=GetTickCount64()+5000;
+    // ApiScriptNativeTask appends the tenth (task) cell itself.
+    if(!waitTask("VI_GIVE_ITEM_TO_PED_ASYNC",vice_values::inventoryTask,request.data(),
+        static_cast<uint32_t>(request.size()),end))return 0;
+    do {
+        if(!yes("DOES_ENTITY_EXIST",{p.lo,p.hi})||!yes("IS_ENTITY_A_PED",{p.lo,p.hi}))return 0;
+        bool has=false;
+        if(!heldWeapon(p,key,has))return 0;
+        if(vice_values::received(weapon,before,itemCount(p,key),had,has))return 1;
     }while(GetTickCount64()<end&&WaitInScript(0)&&allowed());
     return 0;
 }
+}
+SHVIX int giveWeapon(shvi_entity_ref p,uint32_t key){return toolkit::issueItem(p,key,1,true);}
 SHVIX int vehiclePlateGet(shvi_entity_ref v,char* dst,int cap){
     if(!dst||cap<=0)return 0;
     dst[0]=0;uint64_t u=0;
@@ -171,10 +191,36 @@ SHVIX int vehiclePlateSet(shvi_entity_ref v,const char* text){
     uint64_t result=0;
     return toolkit::call("VI_VEHICLE_PLATE_SET",{v.lo,v.hi,u},result)&&result==1;
 }
+static int ViceVehicleFeature(std::string_view);
+static int VicePresentFeature(std::string_view);
+static int ViceMapFeature(std::string_view);
+static int ViceHudFeature(std::string_view key);
+static int ViceStylesFeature(std::string_view key);
+static int VicePedFeature(std::string_view key);
+static int ViceCardsFeature(std::string_view key);
+static int ViceWorldFeature(std::string_view key);
 SHVIX int getHookFeature(const char* name){
     if(!name||strnlen_s(name,96)>=96)return -1;
     const std::string_view key(name);
+    if (const int ok=ViceVehicleFeature(key); ok>=0) return ok;
+    if(key=="layerBegin"||key=="layerEnd"||key=="layerDraw"||key=="layerFree")
+        return vice_layers::enabled()&&ProbeCapability("canvas");
+    if (const int ok=VicePresentFeature(key); ok>=0) return ok;
+    if (const int ok=ViceMapFeature(key); ok>=0) return ok;
+    for (auto n:{"getFlowState","getFlowActiveNodes","flowRun","autosaveRunning",
+                 "holdGameSaves","phoneAppAdd","phoneAppRemove","phoneAppShown"}) if(key==n)return 0;
+    if(key=="drawImagePartSdf"||key=="beginMask"||key=="endMask")
+        return vice_layers::enabled()&&ProbeCapability("canvas");
+    if (const int ok=ViceStylesFeature(key); ok>=0) return ok;
+    for (auto n:{"drawImageAdd","drawGradient","drawImageFrame","preloadTextures","getTextHeight"})
+        if(key==n)return ProbeCapability("canvas");
+    if (const int ok=VicePedFeature(key); ok>=0) return ok;
+    if (const int ok=ViceCardsFeature(key); ok>=0) return ok;
+    if (const int ok=ViceHudFeature(key); ok>=0) return ok;
+    if (const int ok=ViceWorldFeature(key); ok>=0) return ok;
     if(key=="getHookBuild"||key=="getHookVersion"||key=="getHookFeature")return 1;
+    if(key=="gameState")return ProbeCapability("script_tick")&&ProbeCapability("natives")&&ApiGameBuild()==1794606036u&&g&&!g->adapter&&!g->portable&&!g->guard.Latched();
+    if(key=="unloadHandlerRegister")return ProbeCapability("script_cleanup");
     if(key=="eventSubscribe"||key=="eventUnsubscribe"||key=="eventEmit")return ProbeCapability("messages");
     if(key=="getLayerName"||key=="getGameBuildName")return ProbeCapability("script_tick");
     if(key=="blockGameKey")return ProbeCapability("keyboard")&&(input::Supported()&input::kBlockKeyboard);
@@ -184,10 +230,11 @@ SHVIX int getHookFeature(const char* name){
                 "menuPageInfo","menuItemInfo","menuItemUse","menuTakeOpen"})if(key==n)return ProbeCapability("script_tick");
     if(key=="getMouseState"||key=="keyToText"||key=="getPadState"||key=="getPadKind")return ProbeCapability("keyboard");
     for(auto n:{"drawLine","drawPoly","clipBegin","clipEnd","drawTextFont","getTextWidthFont","createTextureFromPixels",
-                 "setTexturePixels","getImageInfo","releaseTexture","drawImagePart"})if(key==n)return ProbeCapability("present");
-    for(auto n:{"audioPlay","audioStop","audioPlaying","audioVolume","audioState"})if(key==n)return ProbeCapability("script_tick");
+                 "setTexturePixels","getImageInfo","releaseTexture","drawImagePart"})if(key==n)return ProbeCapability("canvas");
+    for(auto n:{"audioPlay","audioStop","audioPlaying","audioVolume","audioState","audioPlayAt","audioMove","audioError"})if(key==n)return ProbeCapability("script_tick");
     if(key=="moneyGet")return probe("VI_MONEY_BALANCE");
     if(key=="moneyAdd")return probe("VI_MONEY_BALANCE")&&probe("VI_MONEY_BUCKET_SET");
+    if((key=="giveItem"||key=="giveWeapon") && (!probe("HAS_PED_GOT_WEAPON")||ApiGameBuild()!=1794606036u))return 0;
     if(key=="itemCount"||key=="giveItem")return probe("_INVENTORY_GET_INVENTORY_ID_FROM_PED")&&
         probe("_INVENTORY_GET_INVENTORY_IS_VALID")&&probe("_INVENTORY_GET_INVENTORY_ITEM_COUNT_WITH_ITEMID")&&
         (key=="itemCount"||(probe("VI_SCRIPT_PIN_READY")&&probe("_ITEMDATABASE_IS_KEY_VALID")&&probe("VI_GIVE_ITEM_TO_PED_ASYNC")));

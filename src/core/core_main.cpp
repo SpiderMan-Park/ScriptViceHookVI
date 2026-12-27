@@ -3,6 +3,7 @@
 #include "builtin.h"
 #include "build_version.h"
 #include "plugin_plan.h"
+#include "plugin_capabilities.h"
 #include "profiles.h"
 #include "runner_layout.h"
 #include "resource_service.h"
@@ -10,16 +11,33 @@
 #include "game_mount.h"
 #include "vise_events.h"
 #include <shvi/services.h>
+#include <shvi/vice.h>
 #include <shvi/host.h>
 #include <vise.h>
 #include <shvi/vise_guest.h>
+#include <shvi/vise_runtime.h>
 #include <intrin.h>
+#include <dwrite_3.h>
+#include <wrl/client.h>
+// rpcndr.h defines small as char, which collides with callback snapshots.
+#ifdef small
+#undef small
+#endif
 #include "callbacks.h"
 #include "crossmap.h"
 #include "denylist.h"
 #include "engine_call.h"
 #include "optional_natives.h"
 #include "fiber_scheduler.h"
+#include "frame_admission.h"
+#include "vice_input.h"
+#include "../../compat/vice_client.h"
+#include "vice_transport.h"
+#include "vice_unload.h"
+#include "vice_values.h"
+#include "vice_requirements.h"
+#include "json.h"
+#include "../script/hash.h"
 #include "game_profile.h"
 #include "host_info.h"
 #include "hot_reload.h"
@@ -28,8 +46,45 @@
 #include "plugin_messages.h"
 #include "plugin_menu.h"
 #include "plugin_sound.h"
+#include "plugin_motion_fx.h"
+#include "mouse_history.h"
+#include <shvi/motion_fx.h>
+#include <shvi/motion_sample.h>
+#include <shvi/motion_control.h>
+#include <shvi/entity_update.h>
+#include <shvi/entity_link.h>
+#include <shvi/ped_group.h>
+#include <shvi/segment_visibility.h>
+#include <shvi/segment_targets.h>
+#include <shvi/segment_budget.h>
+#include <chrono>
+static_assert(sizeof(shvi_motion_sample_v1)==112);
+static_assert(sizeof(shvi_move_receipt_v1)==32);
+static_assert(offsetof(shvi_motion_control_v1,size)==0);
+static_assert(offsetof(shvi_motion_control_v1,abi_major)==4);
+static_assert(offsetof(shvi_motion_control_v1,abi_minor)==6);
+static_assert(offsetof(shvi_motion_control_v1,capabilities)==8);
+static_assert(offsetof(shvi_motion_control_v1,velocity)==16);
+static_assert(offsetof(shvi_motion_control_v1,observe)==24);
+static_assert(offsetof(shvi_motion_control_v1,stop)==32);
+static_assert(offsetof(shvi_motion_control_v1,impulse)==40);
+static_assert(offsetof(shvi_motion_control_v1,entity_impulse)==48);
+static_assert(offsetof(shvi_motion_control_v1,measure)==56 && sizeof(shvi_motion_control_v1)==64);
+static_assert(offsetof(shvi_entity_link_v1,begin_release)==40 && sizeof(shvi_entity_link_v1)==72);
+static_assert(offsetof(shvi_motion_samples_v1,generation)==16&&sizeof(shvi_motion_samples_v1)==24);
+#include <shvi/motion_blur.h>
 #include <shvi/sound.h>
 #include <shvi/controls.h>
+#include <shvi/camera_lease.h>
+#include <shvi/camera_view.h>
+#include <shvi/vehicle_damage.hpp>
+#include <shvi/motion_query.hpp>
+static_assert(offsetof(shvi_camera_lease_v1,release)==24);
+static_assert(offsetof(shvi_camera_lease_v1,owns)==32);
+static_assert(offsetof(shvi_camera_lease_v1,begin)==40&&offsetof(shvi_camera_lease_v1,pending)==48);
+static_assert(offsetof(shvi_camera_lease_v1,status)==56&&offsetof(shvi_camera_lease_v1,begin_timed)==64);
+static_assert(offsetof(shvi_camera_lease_v1,timing)==72&&offsetof(shvi_camera_lease_v1,renew_checked)==80&&
+              offsetof(shvi_camera_lease_v1,settling)==88&&sizeof(shvi_camera_lease_v1)==96);
 #include <shvi/canvas.h>
 #include <Xinput.h>
 #include "invoker.h"
@@ -40,6 +95,7 @@
 #include "title_finder.h"
 #include "trace.h"
 #include "overlay_d3d12.h"
+#include "canvas_polygon.h"
 #include "engine/draw.h"
 #include "engine/game_code.h"
 #include "engine/notify.h"
@@ -67,8 +123,91 @@
 #include <unordered_set>
 #include <vector>
 
+#include <charconv>
+#include <map>
+#include <deque>
+#include <condition_variable>
+#include <limits>
+#include <string_view>
+#include <climits>
+#include <bit>
 namespace shvi {
+namespace game_sound { static void tick(); }
+namespace vice_config { static void shutdown(); }
+namespace vice_present { static void removeOwner(void*); static bool finishAttach(HMODULE); }
+namespace vice_events {
+    static void tick() noexcept;
+    static void reset(bool);
+    static void removeOwner(void*);
+    static bool finishAttach(HMODULE) noexcept;
+}
+namespace vice_state { static void tick(); static void reset(); }
+namespace client { static bool startChildren(); static void refuse(const char*); }
+namespace vice_vehicle { static void prepare(); }
+namespace vice_backend_input {
+    using KeyEvent=void(*)(DWORD,WORD,BYTE,BOOL,BOOL,BOOL,BOOL);
+    static bool attach(HMODULE,HMODULE,KeyEvent);
+    static bool active();
+    static void onKey(DWORD,WORD,BYTE,BOOL,BOOL,BOOL,BOOL);
+    static int block(uint32_t);
+    static int blockKey(int);
+    static void tick();
+    static void publish();
+    static void reset();
+    static void removeOwner(void*);
+    static void detach();
+}
+#include "vice_backend_draw.inc"
+// Both paths accept the same local texture IDs. Only the selected renderer
+// may interpret them. Neither path probes another renderer for missing IDs.
+namespace image_route {
+#define SHVI_DRAW_ROUTE(name) template<class... A> static auto name(A&&... args) { \
+    if(vice_backend_draw::active())return vice_backend_draw::name(std::forward<A>(args)...); \
+    return overlay::name(std::forward<A>(args)...); }
+SHVI_DRAW_ROUTE(TextureAdd)
+SHVI_DRAW_ROUTE(TextureExists)
+SHVI_DRAW_ROUTE(TextureFreeOwner)
+SHVI_DRAW_ROUTE(Pixels)
+SHVI_DRAW_ROUTE(ImageSize)
+SHVI_DRAW_ROUTE(Preload)
+SHVI_DRAW_ROUTE(FreeImage)
+SHVI_DRAW_ROUTE(WarmRegisteredImages)
+#undef SHVI_DRAW_ROUTE
+}
+namespace vice_map { static void reap(); static void removeOwner(void*); static void reset(); }
+namespace vice_styles {
+    static void removeOwner(void*) noexcept;
+    static void reset(bool) noexcept;
+    static void flush() noexcept;
+}
+namespace vice_layers {
+    static void finish() noexcept;
+    static void removeOwner(void*);
+    static void reset(bool latch);
+    template<class View> static uint64_t viewKey(const View& view);
+    static bool publish(uint64_t) noexcept;
+}
+namespace vice_cards { static void setOverlay(bool); static void tick() noexcept; static void reset(); static void removeOwner(void*); }
+namespace vice_hud { static void drawFrame(); static void removeOwner(void*); static void reset(); }
+namespace vice_control { static void reset(); static void removeOwner(void*); static void publish(); static bool muted(void*); static bool obscured(void*); }
 namespace toolkit { static void reap(); }
+namespace ped_group { static void removeOwner(void*); }
+namespace entity_link { static void invalidate(); static void reap(); static void removeOwner(void*); }
+namespace segment_visibility { static void reap(); static void removeOwner(void*); static void reset(); }
+namespace motion_control { static void removeOwner(void*); }
+namespace motion_sample { static void worldEnded(); static void tick(bool); static void fence(); static bool advancedFrame(); }
+namespace motion_sample { static bool duplicateTurn(bool); static frame_admission::Stamp completeTurn(); }
+namespace motion_fx {
+    static void reap();
+    static void observeWorld(Readiness);
+    static void abandonSession();
+    static thread_local bool inGameTick{};
+}
+namespace camera_lease {
+    static void reap();
+    static void sessionClosed();
+    static void removeOwner(void*);
+}
 void RunBenchmarkPostPhysicsCallback();
 namespace {
 
@@ -76,11 +215,14 @@ namespace {
 struct ViseGuest;
 struct PluginRecord {
     std::wstring name;          // file name, e.g. trainer.asi
+    DWORD loaderError{};         // Keep the Win32 error separate from shvi_result.
     std::wstring copy;          // the copy it was loaded from (hot reload), else empty
     HMODULE module = nullptr;   // null: not loaded (failed, or skipped)
     int rc = SHVI_E_NOT_READY;  // shvi_plugin_load's result
     std::string id, version, reason;
     std::shared_ptr<ViseGuest> guest;
+    cost::Ticket costTicket;
+    bool planRejected{};
 };
 
 // shvi\hot_reload.on: plugins load from copies and reload when their file changes (ReloadChangedPlugins).
@@ -88,6 +230,10 @@ struct HotReload {
     bool on = false;
     std::unique_ptr<reload::ShadowStore> store;
     reload::Watcher watcher;
+    bool awaitingOwner = false;
+    // Published on the first ready native tick. A service query can come
+    // from a different thread and must never request an owner tick.
+    std::atomic<bool> cleanupAvailable{false};
     std::uint64_t nextScanMs = 0;
     static constexpr std::uint64_t kScanEveryMs = 500;
 };
@@ -114,7 +260,10 @@ struct Core {
     PluginMessages messages;
     PluginMenu menus;
     PluginSound sounds;
+    PluginMotionFx motionFx;
     std::atomic<int32_t> wheelTotal{};
+    MouseHistory mouseHistory;
+    std::atomic<bool> wantsWindowInput{false};
     ReadyGate ready;                           // T2.6: game in play + guard
     CallbackList<std::uint32_t, int> keys;     // keyboard_register
     std::atomic<uint32_t> keyEpoch{};
@@ -129,6 +278,11 @@ struct Core {
     std::atomic<HMODULE> retiring{nullptr};
     std::unordered_set<uint64_t> bound;
     HotReload hot;
+    client::CheckedCalls viceCalls;
+    int (*viceWorld)(int,shvi_entity_ref*,int){};
+    bool vicePlugins{};
+    const vise_host_api_v1* viceHost{};  // optional single-host mode, no second platform hooks
+    vice_unload::Handlers unloadHandlers;
     std::wstring pluginDir;
     std::vector<std::string> capabilities;
     std::mutex claimMu;
@@ -163,7 +317,7 @@ struct PluginCodeTurn {
         if (held) g_pluginCode.clear(std::memory_order_release);
     }
 };
-std::atomic<bool> g_pluginsRun{false};  // the tick's last word on the ready gate and the guard, for script points
+std::atomic<bool>& g_pluginsRun = g_scriptTurnsLive;  // also consulted by script points
 using BenchmarkPostPhysicsCallback = void (*)();
 std::atomic<BenchmarkPostPhysicsCallback> benchmarkPostPhysics{};
 std::atomic<void*> benchmarkPostPhysicsOwner{};  // module that holds the callback, cleared when it unregisters
@@ -171,6 +325,8 @@ std::atomic<void*> benchmarkPostPhysicsOwner{};  // module that holds the callba
 // ------------------------------------------------------------------ keyboard
 LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     auto orig = reinterpret_cast<WNDPROC>(g->origWndProc.load());
+    if(hwnd==g->window.load()&&!g->guard.Latched())
+        g->mouseHistory.observe(hwnd,msg,w,l);
     if (msg==WM_MOUSEWHEEL)g->wheelTotal.fetch_add(GET_WHEEL_DELTA_WPARAM(w));
     if (msg==WM_KILLFOCUS || (msg==WM_ACTIVATEAPP && !w)) ++g->keyEpoch;
     if (auto ev = TranslateKeyMessage(msg, w, l); ev && !g->guard.Latched())
@@ -188,7 +344,7 @@ BOOL CALLBACK FindMainWindow(HWND hwnd, LPARAM out) {
 
 // Subclass the game window once it exists (it may appear after we start).
 void TryInstallKeyboardHook() {
-    if (g->window.load() || g->keys.Size() == 0) return;
+    if (g->window.load() || (!g->wantsWindowInput.load() && g->keys.Size() == 0)) return;
     HWND hwnd = nullptr;
     EnumWindows(FindMainWindow, reinterpret_cast<LPARAM>(&hwnd));
     if (!hwnd) return;
@@ -208,6 +364,7 @@ void TryInstallKeyboardHook() {
         }
         return;
     }
+    g->mouseHistory.reset();
     g->window = hwnd;
     SHVI_LOG("keyboard: subclassed window %p (%s)", static_cast<void*>(hwnd), g->windowAnsi ? "ANSI" : "Unicode");
 }
@@ -234,15 +391,36 @@ void LogOverlayStatusIfChanged() {
 // The guard latched: drop the menu and stop all overlay GPU work (the core is inert from here on).
 // Any input block ends with it.
 void OverlayOffForLatch() {
+    if (g) g->sounds.StopAll();
+    vice_map::reset();
+    vice_events::reset(true);
+    vice_layers::reset(true);
+    vice_styles::reset(true);
+    vice_cards::reset();
+    vice_hud::reset();
+    vice_backend_input::reset();
+    vice_control::reset();
+    vice_state::reset();
+    motion_fx::abandonSession();
     draw::FinishTick(false);
     overlay::SetEnabled(false);
     input::State().Clear();
 }
 
 void RecordCount();
+static void ClosePluginFrame(frame_admission::Stamp proof={}){
+    const auto ms=cost::microseconds()/1000;
+    for(const auto& r:g->plugins){
+        if(!r.costTicket||!r.module||r.rc!=SHVI_OK)continue;
+        const auto duration=r.costTicket->close(ms,proof.epoch,proof.frame);
+        if(r.costTicket->firstSlow() || (timing::active()&&duration>=8000))
+            SHVI_LOG("[perf plugin] t=%llu module=%ls tick=%u callbacks=%llu us",timing::stamp(),r.name.c_str(),
+                g->frameNo.load(),static_cast<unsigned long long>(duration));
+    }
+}
 void ResetDispatch();
 void DrainGuestEvents();
-void ReloadChangedPlugins();  // hot reload, below
+void ReloadChangedPlugins(bool open);  // hot reload, below
 
 void OnTick() {  // game script thread, once per frame
     if (!g || g->guard.Latched()) {
@@ -252,10 +430,12 @@ void OnTick() {  // game script thread, once per frame
     }
     PluginCodeTurn turn;
     if (!turn.held) return;  // a script point runs on another thread: tick on the next call
+    timing::Turn clockSpan;
     trace::OursScope ours;  // every native call from here on is the hook's or a plugin's: not traced
 
     // Cheap periodic re-check: an anti-cheat client that shows up later latches us.
-    if (g->ticks % 60 == 0) TryInstallKeyboardHook();
+    if (!g->viceHost && (g->ticks % 60 == 0 || (!g->window.load() && g->wantsWindowInput.load())))
+        TryInstallKeyboardHook();
     if (++g->ticks % 300 == 0) {
         for (auto m : g->antiCheat)
             if (GetModuleHandleW(std::wstring(m).c_str()))
@@ -271,30 +451,102 @@ void OnTick() {  // game script thread, once per frame
         OverlayOffForLatch();  // the guard just latched: the menu vanishes, the overlay goes inert
         return;
     }
-    // Before any plugin code runs this tick: no fiber, tick callback or draw item is in use here.
-    if (g->hot.on && GetTickCount64()>=g->hot.nextScanMs) { ReloadChangedPlugins(); RecordCount(); }
-    bool open = g->ready.Update(g->profile->GameReady(), g->guard.Allowed());
+    const auto readiness = g->profile->GameReady();
+    motion_fx::observeWorld(readiness);
+    // A recheck must not publish a worker, drain messages, reload a DLL,
+    // touch the mount queue or advance the plugin clock on an old frame.
+    if(t_scriptFrame.probe && (readiness!=Readiness::Ready || !motion_sample::advancedFrame()))return;
+    bool open = g->ready.Update(readiness, g->guard.Allowed());
+    if(t_scriptFrame.probe&&!open)return;
+    motion_sample::tick(open);
+    if(motion_sample::duplicateTurn(open))return;
+    // Publish both owners under PluginCodeTurn, never on a skipped worker.
+    if(open && g->viceHost && !g->vicePlugins){
+        if(!client::startChildren()){client::refuse("R12: required host services unavailable");return;}
+    }
+    if(open && t_scriptFrame.fenceOwner){
+        auto expected=t_scriptFrame.prior;
+        if(!t_scriptFrame.fenceOwner->compare_exchange_strong(expected,t_scriptFrame.candidate,
+                std::memory_order_acq_rel))return;
+        g->scriptTid.store(t_scriptFrame.candidate,std::memory_order_release);
+    }
+    if(!open&&g->ready.Changed())segment_visibility::reset();
+    // The owner tick requested by a previous scan may arrive before the
+    // normal watcher interval. Re-read the settled file, never cache a DLL
+    // pointer or a stale change across ticks.
+    if (open) {
+        if(!t_scriptFrame.fenceOwner)g->scriptTid=GetCurrentThreadId();
+        if (g->hot.on && !g->freezeReload && !g->adapter && !g->portable &&
+            g->invoker && g->boundCount>0 && !g->hot.cleanupAvailable.load() &&
+            g->profile->SupportsScriptCleanup())
+            g->hot.cleanupAvailable.store(true);
+    }
+    if (g->hot.on && (GetTickCount64()>=g->hot.nextScanMs ||
+        (open && g->hot.awaitingOwner && g->profile->ScriptCleanupTick()==SHVI_OK))) {
+        ReloadChangedPlugins(open);
+        RecordCount();
+        if (g->guard.Latched()) { OverlayOffForLatch(); return; }
+    }
     if (g->earlyStage && g->guard.Allowed()) game_mount::Tick(open);
     g_pluginsRun.store(open, std::memory_order_release);
     if (g->ready.Changed())
         SHVI_LOG("game-ready gate %s", open ? "open: plugins run" : "closed: plugins paused");
     if (!open) {
+        g->sounds.StopAll();
+        vice_events::reset(false);
+        vice_layers::reset(false);
+        vice_styles::reset(false);
+        vice_cards::reset();
+        vice_hud::reset();
+        vice_backend_input::reset();
+        vice_control::reset();
+        vice_state::reset();
+        camera_lease::sessionClosed();
+        entity_link::invalidate();
         const bool notes = toast::Default().Draw(draw::List());
-        if (notes) draw::FinishTick(true);
+        if (notes) {
+            draw::FinishTick(true);
+            if (g->viceHost && g->guard.Allowed() && vice_backend_draw::active())
+                vice_backend_draw::submit();
+        }
         else if (g->ready.Changed() || g->notesShown) draw::FinishTick(false);
         g->notesShown=notes;
         input::State().Clear();
         return;
     }
-    const auto frame = ++g->frameNo;
-    g->scriptTid=GetCurrentThreadId();
-    g->notesShown=false;
+    if(frame_admission::current.prepare && t_scriptFrame.epoch && g->guard.Allowed())
+        frame_admission::current.prepare();
+    struct EffectTick {
+        EffectTick(){motion_fx::inGameTick=true;}
+        ~EffectTick(){motion_fx::inGameTick=false;}
+    } effectTick;
     t_inTickCallback = true;
+    const auto frame = ++g->frameNo;
+    clockSpan.frame=frame;
+    clockSpan.mark("context");
+    g->notesShown=false;
+    clockSpan.mark("camera");
+    camera_lease::reap();
+    clockSpan.mark("links");
+    entity_link::reap();
+    segment_visibility::reap();
     toolkit::reap();
+    vice_map::reap();
+    clockSpan.mark("particles");
+    motion_fx::reap();
+    clockSpan.mark("audio");
+    game_sound::tick();
+    clockSpan.mark("state");
+    if(g->viceHost)vice_backend_input::tick();
+    vice_state::tick();
+    clockSpan.mark("queues");
+    vice_events::tick();
     g->messages.Drain(ResetDispatch);
     g->menus.Drain(ResetDispatch);
     DrainGuestEvents();
+    clockSpan.mark("plugins");
     g->tickCallbacks.RunAfter(ResetDispatch);
+    clockSpan.mark("fibers");
     t_inTickCallback = false;
     if (g->guard.Latched()) {
         OverlayOffForLatch();
@@ -306,10 +558,21 @@ void OnTick() {  // game script thread, once per frame
         return;
     }
     // After every plugin ran: pictures added this frame go to the game now, removed ones are let go.
+    clockSpan.mark("textures");
     g->uiTextures.Pump(GetTickCount64());
+    clockSpan.mark("draw");
+    vice_styles::flush();
+    vice_hud::drawFrame();
+    vice_cards::tick();
+    vice_control::publish();
     toast::Default().Draw(draw::List());  // after every plugin's items: notifications sit on top
-    draw::FinishTick(true);
+    if(g->viceHost||!vice_layers::publish(vice_layers::viewKey(overlay::GetDrawSize())))draw::FinishTick(true);
+    if(g->viceHost){
+        vice_backend_draw::submit();
+        vice_backend_input::publish();
+    }
     input::State().Publish(GetTickCount64());  // what plugins asked this tick holds until the next one
+    ClosePluginFrame(motion_sample::completeTurn());
     // A successful registration says nothing about active story ticks. Report
     // only completed ticks, without treating overlay availability as drawing.
     if (frame == 1 || frame == 120) {
@@ -360,13 +623,28 @@ void ApiModuleUnregister(void* module) {
     g->messages.RemoveOwner(module);
     g->menus.RemoveOwner(module);
     g->sounds.RemoveOwner(module);
+    vice_events::removeOwner(module);
+    vice_layers::removeOwner(module);
+    vice_styles::removeOwner(module);
+    vice_cards::removeOwner(module);
+    vice_hud::removeOwner(module);
+    vice_backend_input::removeOwner(module);
+    vice_control::removeOwner(module);
+    vice_map::removeOwner(module);
+    camera_lease::removeOwner(module);
+    ped_group::removeOwner(module);
+    entity_link::removeOwner(module);
+    segment_visibility::removeOwner(module);
+    motion_control::removeOwner(module);
+    g->motionFx.RemoveOwner(module);
     g->scheduler.RemoveOwner(module);
     g->tickCallbacks.RemoveOwner(module);
+    g->mouseHistory.removeOwner(module);
     g->keys.RemoveOwner(module);
     RemovePresentOwner(static_cast<HMODULE>(module));
     if (module) RemoveGameHooks(nullptr, module);  // before the plugin's detours go away
     if (module) RemoveScriptPoints(module);
-    overlay::TextureFreeOwner(module);  // GPU memory goes once the frames that may draw them are done
+    image_route::TextureFreeOwner(module);  // GPU memory goes once the frames that may draw them are done
     g->uiTextures.RemoveOwner(module);  // the game lets go of its pictures at the next tick
     // The post-physics callback is a raw pointer into the plugin: drop it before the plugin goes away.
     if (module && benchmarkPostPhysicsOwner.load(std::memory_order_acquire) == module) {
@@ -442,6 +720,11 @@ int ApiWorldGetAll(std::uint32_t kind, shvi_entity_ref* out, int max) {
     if (g->adapter) return SHVI_E_UNSUPPORTED;
     if (!InGameCallback("world_get_all")) return SHVI_E_NOT_READY;
     static_assert(sizeof(shvi_entity_ref) == 2 * sizeof(std::uint64_t));
+    if(g->viceHost){
+        if(kind>SHVI_ENTITY_PICKUP||!g->viceWorld||!g->guard.Allowed())return SHVI_E_UNSUPPORTED;
+        const int n=g->viceWorld(int(kind),out,max);
+        return n>=0?n:SHVI_E_NOT_READY;
+    }
     return g->profile->WorldGetAll(kind, reinterpret_cast<std::uint64_t*>(out), max);
 }
 void* ApiEntityPtr(const shvi_entity_ref* ref) {
@@ -550,6 +833,7 @@ int ApiInputBlock(std::uint32_t flags) {
     if (g->guard.Latched()) return SHVI_E_BLOCKED;
     if (flags & ~input::kBlockAll) return SHVI_E_INVALID_ARG;
     if (!InGameCallback("input_block")) return SHVI_E_NOT_READY;
+    if (vice_backend_input::active())return vice_backend_input::block(flags);
     if (flags && !(flags & input::Supported())) return SHVI_E_UNSUPPORTED;
     input::State().Request(flags);
     return SHVI_OK;
@@ -584,7 +868,7 @@ int ApiTextureLoad(void* module, const char* utf8Path, std::uint32_t* id) {
         DWORD n = GetModuleFileNameW(m, buf, static_cast<DWORD>(std::size(buf)));
         if (n > 0 && n < std::size(buf)) moduleFile.assign(buf, n);
     }
-    std::uint32_t got = overlay::TextureAdd(overlay::ImagePath(moduleFile, Widen(utf8Path)), OwnerOf(module));
+    std::uint32_t got = image_route::TextureAdd(overlay::ImagePath(moduleFile, Widen(utf8Path)), OwnerOf(module));
     if (!got) {
         SHVI_LOG("texture_load: %s not loaded (no such file next to the plugin, or too many images)", utf8Path);
         return SHVI_E_INVALID_ARG;
@@ -600,7 +884,8 @@ int ApiDrawImage(std::uint32_t id, float x, float y, float w, float h, std::uint
     if (!id || !(w > 0) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h))
         return SHVI_E_INVALID_ARG;
     if (!InGameCallback("draw_image")) return SHVI_E_NOT_READY;
-    if (!overlay::TextureExists(id)) return SHVI_E_INVALID_ARG;
+    if (!image_route::TextureExists(id)) return SHVI_E_INVALID_ARG;
+    if(vice_backend_draw::active()&&!vice_backend_draw::supportsTint(id,rgba))return SHVI_E_UNSUPPORTED;
     draw::List().AddImage(id, x, y, w, h, rgba);
     return SHVI_OK;
 }
@@ -611,6 +896,7 @@ int ApiUiTextureAdd(void* module, const char* name, const void* data, std::uint3
     if (key) *key = 0;
     if (!g) return SHVI_E_NOT_READY;
     if (g->guard.Latched()) return SHVI_E_BLOCKED;
+    if(g->viceHost && !g->profile->UiTextures())return SHVI_E_UNSUPPORTED;
     const int rc = g->uiTextures.Add(OwnerOf(module), name, data, size, key);
     if (rc == SHVI_E_INVALID_ARG)
         SHVI_LOG("ui_texture_add: %s refused (a name of a-z 0-9 _ up to 63 bytes, not in use; 16 B to 16 MiB of data)",
@@ -620,11 +906,13 @@ int ApiUiTextureAdd(void* module, const char* name, const void* data, std::uint3
 int ApiUiTextureStatus(const char* name) {
     if (!g) return SHVI_E_NOT_READY;
     if (g->guard.Latched()) return SHVI_E_BLOCKED;
+    if(g->viceHost && !g->profile->UiTextures())return SHVI_E_UNSUPPORTED;
     return g->uiTextures.Status(name);
 }
 int ApiUiTextureRemove(const char* name) {
     if (!g) return SHVI_E_NOT_READY;
     if (g->guard.Latched()) return SHVI_E_BLOCKED;
+    if(g->viceHost && !g->profile->UiTextures())return SHVI_E_UNSUPPORTED;
     return g->uiTextures.Remove(name);
 }
 
@@ -1025,6 +1313,7 @@ void PresentTrampoline(const overlay::PresentContext& c, void* p) {
 int ApiPresentRegister(shvi_present_fn fn, void* user) {
     if (!g || !fn) return SHVI_E_INVALID_ARG;
     if (g->guard.Latched()) return SHVI_E_BLOCKED;
+    if(g->viceHost)return SHVI_E_UNSUPPORTED; // host callbacks precede the overlay
     // The overlay's lock is taken outside g_presentMu: a present callback may call us.
     auto owner=ModuleOf(reinterpret_cast<const void*>(fn));
     if(!owner||owner==g->retiring.load())return SHVI_E_INVALID_ARG;
@@ -1069,6 +1358,7 @@ int ApiPresentUnregister(shvi_present_fn fn, void* user) {
 }
 
 void RemovePresentOwner(HMODULE owner) {
+    vice_present::removeOwner(owner);
     DropPresents([&](const PresentEntry& e) { return e.owner == owner; });
 }
 
@@ -1153,6 +1443,16 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy, std:
         r.reason="Unavailable, linked or already loaded";
         return r;
     }
+    // Official ViceHook handles its own manifest format in the mods root.
+    // Here check the independent import provider before any ASI entry runs.
+    if(!g->viceHost && !g->adapter && !g->portable){
+        auto why=vice_requirements::check(PluginsDir(),name);
+        if(!why.empty()){
+            SHVI_LOG("plugin %s: requirements rejected: %s",n.c_str(),why.c_str());
+            r.planRejected=true;r.reason=std::move(why);r.rc=SHVI_E_UNSUPPORTED;
+            return r;
+        }
+    }
     DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32;
     if (!copy.empty()) {
         path = copy;
@@ -1163,8 +1463,11 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy, std:
     loadingBatch=&batch;
     HMODULE m = LoadLibraryExW(path.c_str(), nullptr, flags);
     loadingBatch=nullptr;
+    const bool stagedEvents=vice_events::finishAttach(api=="auto" ? m : nullptr);
+    const bool stagedPresent=vice_present::finishAttach(api=="auto" ? m : nullptr);
     if (!m) {
         const DWORD error=GetLastError();
+        r.loaderError=error;
         r.reason="Windows loader error "+std::to_string(error);
         if (error==126) r.reason+=" (check required DLLs)";
         if (error==193) r.reason+=" (expected a Windows x64 plugin)";
@@ -1176,7 +1479,7 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy, std:
     auto load = reinterpret_cast<shvi_plugin_load_fn>(GetProcAddress(m, "shvi_plugin_load"));
     auto viseInit = reinterpret_cast<vise_plugin_entry_fn>(GetProcAddress(m, "vise_plugin_init"));
     const bool guest=api=="vise";
-    bool direct=false;
+    bool direct=stagedPresent||stagedEvents;
     for(const auto& item:batch.pending)
         if(api=="auto" && item.owner==m && PublishRegistration(item)) direct=true;
     if(!load && direct){
@@ -1214,6 +1517,7 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy, std:
     if (r.rc != SHVI_OK) {
         if(r.reason.empty()) r.reason="Initialization returned "+std::to_string(r.rc);
         Retire retire(m);
+        (void)g->unloadHandlers.take(m);
         ApiModuleUnregister(m);
         g->scheduler.DropOwnerNow(m);
         // A callback adapter has a finite lifetime. Never retain its rejected modules.
@@ -1222,24 +1526,71 @@ PluginRecord LoadPlugin(const std::wstring& name, const std::wstring& copy, std:
     return r;
 }
 
+// Only ReloadChangedPlugins can supply this optional function. A normal
+// adapter shutdown never enters a script context or invokes this export.
+static shvi_plugin_script_cleanup_fn CleanupExport(const PluginRecord* r){
+    if(!r||!r->module||(r->guest&&!r->guest->usesRuntime)||r->rc!=SHVI_OK)return nullptr;
+    auto fn=GetProcAddress(r->module,"shvi_plugin_script_cleanup");
+    if(!fn||!CallbackModule(r->module,reinterpret_cast<const void*>(fn)))return nullptr;
+    return reinterpret_cast<shvi_plugin_script_cleanup_fn>(fn);
+}
+
+static void RunScriptCleanup(shvi_plugin_script_cleanup_fn fn,const std::string& name){
+    if(!fn||!g||g->adapter||!g->invoker||!g->guard.Allowed()||
+       g->scriptTid.load()!=GetCurrentThreadId()||t_inTickCallback||
+       FiberScheduler::InScript()||g->profile->ScriptCleanupTick()!=SHVI_OK)return;
+    ResetDispatch();
+    DWORD code=0;
+    t_inTickCallback=true;
+    const bool ok=SehPluginUnload(fn,&code);
+    t_inTickCallback=false;
+    ResetDispatch();
+    if(!ok)SHVI_LOG("plugin %s: script cleanup faulted (0x%08lX)",name.c_str(),static_cast<unsigned long>(code));
+}
+
 // Game thread, between ticks (no plugin code runs on it). Stops everything the plugin registered,
 // then unloads it. false: the module was kept loaded (a keyboard callback did not return).
-bool UnloadPlugin(PluginRecord& r) {
+bool UnloadPlugin(PluginRecord& r, shvi_plugin_script_cleanup_fn cleanup=nullptr, bool hotCleanup=false) {
     const std::string n = Narrow(r.name);
     if (!r.module) return true;
     Retire retire(r.module);
     // Stop consumers and drain snapshots before the plugin frees its state.
+    vice_map::removeOwner(r.module);
+    vice_events::removeOwner(r.module);
+    vice_layers::removeOwner(r.module);
+    vice_styles::removeOwner(r.module);
+    vice_cards::removeOwner(r.module);
+    vice_hud::removeOwner(r.module);
+    vice_backend_input::removeOwner(r.module);
+    vice_control::removeOwner(r.module);
+    camera_lease::removeOwner(r.module);
+    ped_group::removeOwner(r.module);
+    entity_link::removeOwner(r.module);
+    segment_visibility::removeOwner(r.module);
+    motion_control::removeOwner(r.module);
+    g->mouseHistory.removeOwner(r.module);
     g->keys.RemoveOwner(r.module);
     g->tickCallbacks.RemoveOwner(r.module);
     RemovePresentOwner(r.module);
     RemoveScriptPoints(r.module);
-    const auto stopped=g->scheduler.DropOwnerNow(r.module);
     if(!g->keys.WaitIdle(1000)){
         SHVI_LOG("plugin %s: callback still active, keeping module and state resident",n.c_str());
         return false;
     }
+    // Once all non-script entry points have drained, the ASI still owns
+    // its sleeping fibers. Reload handlers need that state to undo changes.
+    const auto handlers=g->unloadHandlers.take(r.module);
+    if(hotCleanup && r.rc==SHVI_OK) {
+        for(size_t j=0;j<handlers.count;++j){
+            const auto fn=handlers.calls[j];
+            if(ModuleOf(reinterpret_cast<const void*>(fn))==r.module)RunScriptCleanup(fn,n);
+        }
+    }
+    const auto stopped=g->scheduler.DropOwnerNow(r.module);
     if (r.rc == SHVI_OK) {
         // No new window callbacks can start during plugin shutdown.
+        // Native dispatch closes before any general shutdown code runs.
+        if(cleanup) RunScriptCleanup(cleanup,n);
         if (r.guest) r.guest->Stop();
         else if (auto unload = reinterpret_cast<shvi_plugin_unload_fn>(GetProcAddress(r.module, "shvi_plugin_unload"))) {
             DWORD code = 0;
@@ -1270,6 +1621,7 @@ bool UnloadPlugin(PluginRecord& r) {
 
 void LoadPlugins() {
     PrepareServices();
+    vice_vehicle::prepare();
     if (!ValidDir(g->host.shviDir)||!ValidDir(PluginsDir())) return;
     auto files = reload::ListDir(PluginsDir(), L".asi");
     if (files.empty()) {
@@ -1302,7 +1654,7 @@ void LoadPlugins() {
     }
     std::vector<std::wstring> names;
     for (const auto& f: files) names.push_back(f.name);
-    const bool allowVise=!GetModuleHandleW(L"vise_core.dll") && (!g->adapter || g->portable);
+    const bool allowVise=!g->viceHost && !GetModuleHandleW(L"vise_core.dll") && (!g->adapter || g->portable);
     auto plan=plugins::BuildPlan(PluginsDir(), names,
         {SHVI_ABI_MAJOR,SHVI_ABI_MINOR,ApiGameBuild(),g->capabilities,allowVise});
     if (plan.hasManifests) g->freezeReload=true;
@@ -1310,7 +1662,7 @@ void LoadPlugins() {
     std::vector<reload::DirEntry> loaded;
     for (const auto& f: plan.rejected) Reject(f.name,f.id,f.version,f.reason);
     for (const auto& f : plan.load) {
-        if (f.api=="vise" && GetModuleHandleW(L"vise_core.dll")) {
+        if (f.api=="vise" && (g->viceHost || GetModuleHandleW(L"vise_core.dll"))) {
             Reject(f.name,f.id,f.version,"VISE already owns this guest API");
             continue;
         }
@@ -1344,23 +1696,42 @@ PluginRecord* FindPlugin(const std::wstring& name) {
 // Hot reload (game thread, once per tick; scans the folder every kScanEveryMs): a plugin whose file
 // was rebuilt is unloaded and loaded again from a fresh copy, a new file is loaded, a deleted one is
 // unloaded. Only after the file has stayed the same for the watcher's settle time.
-void ReloadChangedPlugins() {
+void ReloadChangedPlugins(bool open) {
     std::uint64_t now = GetTickCount64();
-    if (now < g->hot.nextScanMs) return;
+    g->hot.awaitingOwner=false;
     g->hot.nextScanMs = now + HotReload::kScanEveryMs;
     if (g->freezeReload) return;
     if (plugins::HasManifests(PluginsDir())) {
+        g->hot.cleanupAvailable.store(false);
         g->freezeReload=true;
         SHVI_LOG("hot reload suspended: plugin manifests require a restart");
         return;
     }
     for (const auto& c : g->hot.watcher.Update(reload::ListDir(PluginsDir(), L".asi"), now)) {
         const std::string n = Narrow(c.name);
+        if(g->guard.Latched())return;
         PluginRecord* old = FindPlugin(c.name);
+        auto cleanup=CleanupExport(old);
+        bool hotCleanup=old && old->module && old->rc==SHVI_OK && g->unloadHandlers.any(old->module);
+        if(cleanup || hotCleanup){
+            // Leave the watcher's baseline unchanged while waiting. No
+            // consumers are retired and no shadow copy has been created.
+            const int status=open&&g->guard.Allowed()&&g->invoker&&!g->adapter
+                ?g->profile->ScriptCleanupTick():SHVI_E_NOT_READY;
+            if(status==SHVI_E_UNSUPPORTED){cleanup=nullptr; hotCleanup=false;}
+            else if(status!=SHVI_OK){
+                g->hot.awaitingOwner=true;
+                continue;
+            }
+        }
         if (c.kind == reload::Watcher::Kind::Removed) {
             SHVI_LOG("hot reload: %s was deleted", n.c_str());
-            if (old && old->module) toast::Default().Push(n + " unloaded", 0);
-            if (old && UnloadPlugin(*old)) std::erase_if(g->plugins, [&](const PluginRecord& p) { return &p == old; });
+            if (old) {
+                const bool loaded=old->module!=nullptr;
+                if(!UnloadPlugin(*old,cleanup,hotCleanup))continue;
+                std::erase_if(g->plugins, [&](const PluginRecord& p) { return &p == old; });
+                if(loaded)toast::Default().Push(n + " unloaded",0);
+            }
             g->hot.watcher.Commit(c.name, std::nullopt);
             continue;
         }
@@ -1368,13 +1739,15 @@ void ReloadChangedPlugins() {
         std::wstring copy = CopyPlugin(c.name);
         if (copy.empty()) continue;  // the next scan tries again
         SHVI_LOG("hot reload: %s %s", n.c_str(), c.kind == reload::Watcher::Kind::Added ? "is new" : "changed");
-        g->hot.watcher.Commit(c.name, c.stamp);  // done or failed for good: not again until it changes again
         const bool wasLoaded = old && old->module;
-        if (wasLoaded && !UnloadPlugin(*old)) {
+        if (wasLoaded && !UnloadPlugin(*old,cleanup,hotCleanup)) {
+            if(!cleanup && !hotCleanup)g->hot.watcher.Commit(c.name,c.stamp);
             g->hot.store->Discard(copy);
             toast::Default().Push(n + " stopped, not reloaded (a key callback did not return)", 0);
             continue;
         }
+        g->hot.watcher.Commit(c.name,c.stamp);
+        if(g->guard.Latched()){g->hot.store->Discard(copy);return;}
         PluginRecord fresh = LoadPlugin(c.name, copy);
         fresh.id=plugins::LegacyId(c.name);
         fresh.version="0.0.0";
@@ -1464,6 +1837,7 @@ int FinishStart(std::unique_ptr<Core> core, pe::Module exe, ResolveResult rr, st
     SHVI_LOG("profile %s: %d natives resolved, ABI %u.%u",g->profileId.c_str(),g->boundCount,SHVI_ABI_MAJOR,SHVI_ABI_MINOR);
     StartHotReload();
     LoadPlugins();
+    image_route::WarmRegisteredImages();
     RecordCount();
     g_postPhysicsHook.store(&RunBenchmarkPostPhysicsCallback, std::memory_order_release);
     if (!g->profile->InstallTick(&OnTick)) {
@@ -1501,6 +1875,16 @@ std::wstring ParentDir(const std::wstring& path) {
     return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
 }
 
+static bool ForeignViceRuntime(){
+    HMODULE other=nullptr;
+    if(!GetModuleHandleExW(0,L"ViceHook.dll",&other))return false;
+    const auto script=GetProcAddress(other,"scriptRegister");
+    const auto self=ModuleOf(reinterpret_cast<const void*>(&ForeignViceRuntime));
+    const bool foreign=!script||!self||ModuleOf(reinterpret_cast<const void*>(script))!=self;
+    FreeLibrary(other);
+    return foreign;
+}
+
 int Start(HostInfo hostIn, StartKind kind) {
     const bool hosted = kind == StartKind::Hosted;
     auto core = std::make_unique<Core>();
@@ -1512,6 +1896,10 @@ int Start(HostInfo hostIn, StartKind kind) {
     if (kind == StartKind::Proxy || kind == StartKind::Hosted) log::Init(host.shviDir + L"\\shvi.log");
     SHVI_LOG("ScriptHook VI core, ABI %d.%d. Host %s %s (%s start)", SHVI_ABI_MAJOR, SHVI_ABI_MINOR,
              Narrow(host.exeName).c_str(), host.version.ToString().c_str(), StartKindName(kind));
+    if(ForeignViceRuntime()){
+        SHVI_LOG("A separate ViceHook host is active. Not starting a second runtime.");
+        return SHVI_E_UNSUPPORTED;
+    }
     auto title=pe::Module::FromLoaded(host.exe);
     if (!title || !db::Embedded().Valid()){
         SHVI_LOG("Unrecognized title or missing built-in catalog. No plugins started.");
@@ -1551,7 +1939,7 @@ int Start(HostInfo hostIn, StartKind kind) {
 
     // Start only after the exact title and offline preflight pass, before
     // graphics setup can delay the first platform request. No plugin runs here.
-    if (kind == StartKind::ModsFolder && core->family == runner::Family::Larp) {
+    if (kind == StartKind::ModsFolder && runner::SupportsGameMount(core->family)) {
         core->earlyStage = game_mount::Start(host.shviDir,selected->build,reinterpret_cast<uintptr_t>(host.exe));
         if (core->earlyStage && *core->earlyStage!=SHVI_OK &&
             reload::ListDir(core->pluginDir,L".asi").empty() &&
@@ -1568,6 +1956,8 @@ int Start(HostInfo hostIn, StartKind kind) {
         SHVI_LOG("overlay: off (shvi\\overlay.off)");
     } else if (overlay::Install(&draw::List())) {
         core->overlayAvailable=true;
+        wchar_t cardMode[2]{};
+        vice_cards::setOverlay(GetEnvironmentVariableW(L"SHVI_HUD_TEXT_CARD_OVERLAY",cardMode,2)==1 && cardMode[0]==L'1');
         SHVI_LOG("overlay: installed");
     } else {
         SHVI_LOG("overlay: not installed; plugins run without drawing");
@@ -1668,15 +2058,19 @@ int FindTitleInModsFolder(HostInfo* out) {
     auto plugins=shviDir+L"\\plugins";
     CreateDirectoryW(plugins.c_str(), nullptr);
     if(!ValidDir(plugins))return SHVI_E_BLOCKED;
-    log::Init(shviDir + L"\\shvi.log");
+    // The two native loaders can share a mods directory. Keep each log independent.
+    log::Init(shviDir + (autoPlacement.family == runner::Family::Vodka ?
+                          L"\\shvi-vodka.log" : L"\\shvi.log"));
     SHVI_LOG("ScriptViceHookVI %s",build::version);
+    SHVI_LOG("motion: revision=R12 entry=transport step=checked receipt=focus");
     SHVI_LOG("runner: host=%s layout=%s", runner::Name(autoPlacement.family), runner::Name(autoPlacement.location));
+    SHVI_LOG("runner: resource routing=dual-092.1 eligible=%u", unsigned(runner::SupportsGameMount(autoPlacement.family)));
     if(SafeMode(shviDir)) {
         SHVI_LOG("Safe mode: remove safe_mode.on and restart to enable plugins. No game hooks installed.");
         return SHVI_E_BLOCKED;
     }
     if(reload::ListDir(plugins,L".asi").empty() &&
-       !(autoPlacement.family==runner::Family::Larp && mount::HasAssets(shviDir)) &&
+       !(runner::SupportsGameMount(autoPlacement.family) && mount::HasAssets(shviDir)) &&
        GetFileAttributesW((shviDir+L"\\hot_reload.on").c_str())==INVALID_FILE_ATTRIBUTES) {
         SHVI_LOG("No ASI plugins or loose mods, no game hooks installed.");
         return SHVI_E_NOT_READY;
@@ -1769,6 +2163,7 @@ DWORD WINAPI StartPinned(LPVOID arg) {
     DWORD rc=static_cast<DWORD>(SHVI_E_FAILED);
     try{rc=static_cast<DWORD>(StartFromModsFolder());}catch(...){SHVI_LOG("Runner startup failed");}
     if (rc != SHVI_OK) game_mount::Block("Runner startup failed.");
+    else log::EnablePinnedQueue();
     FreeLibraryAndExitThread(static_cast<HMODULE>(arg),rc);
 }
 
@@ -1776,11 +2171,12 @@ DWORD WINAPI StartPinned(LPVOID arg) {
 // Called by the profile on the game's script tick thread, never while a tick callback or a
 // script fiber runs on it (the invoker's Begin/Push/Call state is not reentrant).
 void RunBenchmarkPostPhysicsCallback() {
-    const auto callback = benchmarkPostPhysics.load(std::memory_order_acquire);
-    if (!callback || !g || !g->ready.Open() || !g->guard.Allowed()) return;
     if (t_inTickCallback || FiberScheduler::InScript()) return;
-    PluginCodeTurn turn;  // not while the tick or a script point runs
-    if (!turn.held) return;
+    PluginCodeTurn turn;  // serialize the shared world clock as well as the callback
+    if (!turn.held || !g || !g->ready.Open() || !g->guard.Allowed()) return;
+    motion_sample::fence();
+    const auto callback = benchmarkPostPhysics.load(std::memory_order_acquire);
+    if (!callback) return;
     struct CallbackGuard {
         CallbackGuard() { t_inTickCallback = true; }
         ~CallbackGuard() { t_inTickCallback = false; }
@@ -1791,7 +2187,9 @@ void RunBenchmarkPostPhysicsCallback() {
 
 #include "exports.inc"
 #include "adapter.inc"
+#include "vice_directory.inc"
 #include "portable.inc"
+#include "vice_client.inc"
 }  // namespace shvi
 
 extern "C" __declspec(dllexport) const shvi_api* shvi_get_api(std::uint32_t abiMajor) {

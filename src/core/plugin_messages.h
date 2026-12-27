@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "plugin_cost.h"
 #include <windows.h>
 #include <shvi/toolkit.h>
 #include <algorithm>
@@ -21,6 +22,7 @@ class PluginMessages {
         std::string topic;
         shvi_message_fn fn;
         void* user;
+        cost::Ticket meter;
     };
     struct Message { std::string topic, text; int lastId; };
     std::mutex mutex_;
@@ -43,7 +45,7 @@ public:
         if(!owner||!fn||!topic||(!Topic(topic)&&std::strcmp(topic,"*")))return 0;
         std::lock_guard lock(mutex_);
         if(serial_==INT_MAX||listeners_.size()>=128)return 0;
-        listeners_.push_back({++serial_,owner,topic,fn,user});
+        listeners_.push_back({++serial_,owner,topic,fn,user,cost::bind(owner)});
         return serial_;
     }
     int Unsubscribe(int id){
@@ -76,14 +78,17 @@ public:
                 for(auto& l:listeners_)if(l.id<=msg.lastId&&(l.topic=="*"||l.topic==msg.topic))active[n++]=l.id;
             }
             for(size_t i=0;i<n;++i){
+                cost::Ticket meter;
                 shvi_message_fn fn=nullptr;
                 void* ctx=nullptr;
                 {
                     std::lock_guard lock(mutex_);
-                    for(auto& l:listeners_)if(l.id==active[i]){fn=l.fn;ctx=l.user;break;}
+                    for(auto& l:listeners_)if(l.id==active[i]){fn=l.fn;ctx=l.user;meter=l.meter;break;}
                 }
                 if(!fn)continue;
-                if(!Invoke(fn,msg.topic.c_str(),msg.text.c_str(),ctx))Unsubscribe(active[i]);
+                cost::Slice visit(meter);
+                const bool ok=Invoke(fn,msg.topic.c_str(),msg.text.c_str(),ctx);visit.finish();
+                if(!ok)Unsubscribe(active[i]);
                 if(after)after();
             }
         }

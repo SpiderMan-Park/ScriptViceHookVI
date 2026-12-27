@@ -125,7 +125,9 @@ static void VISE_CALL DrawHud(void* p,const shvi_vise_draw_v1* draw) {
         if (!item.active) continue;
         auto previous=std::exchange(activeGuest,nullptr);
         const bool blocked=std::exchange(guestNoYield,true);
-        if (!TryHud(item.fn,item.user,draw)) {
+        const bool delivered=TryHud(item.fn,item.user,draw);
+        overlay::EndHudCallback(draw);
+        if (!delivered) {
             item.active=false;
             SHVI_LOG("VISE guest: stopped a faulting HUD callback");
         }
@@ -184,7 +186,7 @@ bool StartTasks() {
         auto& script=scripts[i];
         if (!script.active) continue;
         script.guest=this;
-        g->scheduler.Add(&script,RunScript,&script);
+        g->scheduler.Add(&script,RunScript,&script,0,costTicket);
     }
     if (hudCount) {
         if (overlay::RegisterHud(DrawHud,this)!=SHVI_OK) return false;

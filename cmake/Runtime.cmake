@@ -4,6 +4,14 @@ set(runtime_sources ${SHVI_DISTRIBUTION})
 list(FILTER runtime_sources INCLUDE REGEX "^src/.*[.]cpp$")
 list(REMOVE_ITEM runtime_sources src/core/core_main.cpp)
 add_library(runtime STATIC ${runtime_sources})
+# Recompile the public adapters even when localized include output is
+# unavailable to the build tool.
+foreach(entry IN LISTS SHVI_DISTRIBUTION)
+    if(entry MATCHES "^sdk/include/shvi/.*[.]h(pp)?$")
+        set_property(SOURCE src/core/sdk_adapters.cpp APPEND PROPERTY
+            OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/${entry}")
+    endif()
+endforeach()
 # Localized MSVC include scanning may miss the shared frame layout.
 set_property(SOURCE ${runtime_sources} APPEND PROPERTY OBJECT_DEPENDS
     "${PROJECT_SOURCE_DIR}/src/engine/draw.h"
@@ -22,6 +30,9 @@ set_property(SOURCE src/games/gta6/gta6_profile.cpp APPEND PROPERTY OBJECT_DEPEN
     "${PROJECT_SOURCE_DIR}/third_party/story/options.inc"
     "${PROJECT_SOURCE_DIR}/third_party/story/scenes.inc"
     "${PROJECT_SOURCE_DIR}/third_party/story/plate.inc")
+set_property(SOURCE src/core/overlay_d3d12.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${PROJECT_SOURCE_DIR}/src/core/motion_blur.inc"
+    "${PROJECT_SOURCE_DIR}/src/engine/draw.h")
 # Rebuild the catalog on localized toolchains where Ninja misses includes.
 set_property(SOURCE src/core/mount_service.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${PROJECT_SOURCE_DIR}/src/core/asset_folders.inc"
@@ -39,5 +50,5 @@ add_dependencies(ScriptHookVI shvi_resources)
 target_link_libraries(ScriptHookVI PRIVATE runtime)
 target_compile_options(ScriptHookVI PRIVATE /W4)
 target_link_options(ScriptHookVI PRIVATE
-    /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /OPT:ICF /OPT:REF /INCREMENTAL:NO)
+    /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /OPT:ICF /OPT:REF /INCREMENTAL:NO /Brepro)
 install(TARGETS ScriptHookVI RUNTIME DESTINATION . COMPONENT Runtime)

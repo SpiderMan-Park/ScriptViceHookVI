@@ -1,5 +1,7 @@
 #pragma once
 #include "profiles.h"
+#include "joaat.h"
+#include <cstring>
 #include <shvi/mount.h>
 #include <string_view>
 
@@ -25,6 +27,36 @@ inline bool StreamAsset(std::string_view path) noexcept {
     const auto stem = path.substr(0,end);
     if (stem.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_+-") != stem.npos) return false;
     const auto suffix = path.substr(end);
-    return suffix == ".zdd" || suffix == ".zfid" || suffix == ".zkit" || suffix == ".zsm";
+    return suffix == ".zdd" || suffix == ".zfid" || suffix == ".zkit" || suffix == ".zsm" || suffix == ".zcd";
+}
+// Only the single-page, uncompressed Scarlett ClipStore layout. Verify the
+// root page map (needed on eviction), stem, bucket bounds and key chains.
+inline bool ClipPage(std::string_view key,const unsigned char* file,size_t size) noexcept {
+    if(!file||size<0x100||size>0x10000||(size&15)||!StreamAsset(key)||!key.ends_with(".zcd"))return false;
+    const auto stem=key.substr(7,key.size()-11);
+    const size_t length=size-16;
+    auto word=[&](size_t i){uint32_t x;std::memcpy(&x,file+i,4);return x;};
+    auto ptr=[&](size_t i){uint64_t x;std::memcpy(&x,file+16+i,8);return x;};
+    auto valid=[&](uint64_t addr,size_t span){
+        return addr>=0x500000b0ull&&addr<=0x50000000ull+length&&span<=length-(addr-0x50000000ull);
+    };
+    if(word(0)!=0x38435352||word(4)!=0x1f41||word(8)!=(length|4u)||word(12)!=1)return false;
+    const auto map=ptr(8),name=ptr(0x38),buckets=ptr(0x48);
+    const auto count=word(16+0x50),clips=word(16+0x58)&0xffffu,hash=Joaat(stem);
+    if(!valid(map,32)||file[16+map-0x50000000ull+8]!=1||!valid(name,stem.size()+1)||
+       std::memcmp(file+16+(name-0x50000000ull),stem.data(),stem.size())||
+       file[16+name-0x50000000ull+stem.size()]||word(16+0x68)!=hash||
+       !count||count>4096||!clips||clips>1024||!valid(buckets,8ull*count)||!valid(ptr(0x70),16))return false;
+    unsigned visited=0;
+    for(unsigned i=0;i<count;++i){
+        auto node=ptr(buckets-0x50000000ull+i*8);
+        while(node){
+            if(!valid(node,24)||++visited>clips)return false;
+            const auto at=node-0x50000000ull,id=ptr(at);
+            if((id>>32)!=hash||id%count!=i||!valid(ptr(at+8),16))return false;
+            node=ptr(at+16);
+        }
+    }
+    return visited==clips;
 }
 }

@@ -109,6 +109,7 @@ struct ImGui_ImplDX12_Data
     ID3D12DescriptorHeap*       pd3dSrvDescHeap;
     ID3D12Fence*                Fence;
     UINT64                      FenceLastSignaledValue;
+    bool                        TextureUploadFailed; // host will quarantine the entire backend on failure
     HANDLE                      FenceEvent;
     UINT                        numFramesInFlight;
     bool                        tearingSupport;
@@ -243,7 +244,11 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     if (draw_data->Textures != nullptr)
         for (ImTextureData* tex : *draw_data->Textures)
             if (tex->Status != ImTextureStatus_OK)
+            {
                 ImGui_ImplDX12_UpdateTexture(tex);
+                if (ImGui_ImplDX12_TextureUploadFailed())
+                    return;
+            }
 
     // FIXME: We are assuming that this only gets called once per frame!
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
@@ -394,8 +399,26 @@ static void ImGui_ImplDX12_DestroyTexture(ImTextureData* tex)
     tex->SetStatus(ImTextureStatus_Destroyed);
 }
 
+bool ImGui_ImplDX12_TextureUploadFailed()
+{
+    ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
+    return !bd || bd->TextureUploadFailed;
+}
+
 void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
 {
+    ImGui_ImplDX12_UpdateTextureInFrame(tex, nullptr, nullptr);
+}
+
+void ImGui_ImplDX12_UpdateTextureInFrame(ImTextureData* tex, ID3D12GraphicsCommandList* list, ID3D12Resource** out_upload)
+{
+    if (list && (!out_upload || *out_upload))
+    {
+        ImGui_ImplDX12_GetBackendData()->TextureUploadFailed = true;
+        return;
+    }
+    if (ImGui_ImplDX12_TextureUploadFailed())
+        return;
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     bool need_barrier_before_copy = true; // Do we need a resource barrier before we copy new data in?
 
@@ -428,8 +451,14 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
         ID3D12Resource* pTexture = nullptr;
-        bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture));
+        if (FAILED(bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture))))
+        {
+            bd->InitInfo.SrvDescriptorFreeFn(&bd->InitInfo, backend_tex->hFontSrvCpuDescHandle, backend_tex->hFontSrvGpuDescHandle);
+            IM_DELETE(backend_tex);
+            bd->TextureUploadFailed = true;
+            return;
+        }
 
         // Create SRV
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
@@ -502,17 +531,21 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
 
             HRESULT hr = bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bd->pTexUploadBuffer));
-            IM_ASSERT(SUCCEEDED(hr));
-
-            D3D12_RANGE range = {0, upload_size};
-            hr = bd->pTexUploadBuffer->Map(0, &range, &bd->pTexUploadBufferMapped);
-            IM_ASSERT(SUCCEEDED(hr));
+            D3D12_RANGE range = {0, 0}; // written only
+            if (FAILED(hr) || FAILED(bd->pTexUploadBuffer->Map(0, &range, &bd->pTexUploadBufferMapped)))
+            {
+                bd->TextureUploadFailed = true;
+                return;
+            }
             bd->pTexUploadBufferSize = upload_size;
         }
 
-        bd->pTexCmdAllocator->Reset();
-        bd->pTexCmdList->Reset(bd->pTexCmdAllocator, nullptr);
-        ID3D12GraphicsCommandList* cmdList = bd->pTexCmdList;
+        if (!list && (FAILED(bd->pTexCmdAllocator->Reset()) || FAILED(bd->pTexCmdList->Reset(bd->pTexCmdAllocator, nullptr))))
+        {
+            bd->TextureUploadFailed = true;
+            return;
+        }
+        ID3D12GraphicsCommandList* cmdList = list ? list : bd->pTexCmdList;
 
         // Copy to upload buffer
         for (int y = 0; y < upload_h; y++)
@@ -557,19 +590,38 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
             cmdList->ResourceBarrier(1, &barrier);
         }
 
-        HRESULT hr = cmdList->Close();
-        IM_ASSERT(SUCCEEDED(hr));
+        if (list)
+        {
+            // Copies and dependent draws share a direct list. Never rewrite
+            // this staging buffer while the queue still references it.
+            D3D12_RANGE written = {0, upload_size};
+            bd->pTexUploadBuffer->Unmap(0, &written);
+            *out_upload = bd->pTexUploadBuffer;
+            bd->pTexUploadBuffer = nullptr;
+            bd->pTexUploadBufferMapped = nullptr;
+            bd->pTexUploadBufferSize = 0;
+            tex->SetStatus(ImTextureStatus_OK);
+            return;
+        }
+
+        // Standalone API fallback. Never wait indefinitely inside Present. On a
+        // failed upload, retain the queue resources and report to the host.
+        bd->TextureUploadFailed = true;
+        if (FAILED(cmdList->Close()) || !bd->Fence || !bd->FenceEvent)
+            return;
         ID3D12CommandQueue* cmdQueue = bd->pCommandQueue;
         cmdQueue->ExecuteCommandLists(1, (ID3D12CommandList* const*)&cmdList);
-        hr = cmdQueue->Signal(bd->Fence, ++bd->FenceLastSignaledValue);
-        IM_ASSERT(SUCCEEDED(hr));
-
-        // FIXME-OPT: Suboptimal?
-        // - To remove this may need to create NumFramesInFlight x ImGui_ImplDX12_FrameContext in backend data (mimick docking version)
-        // - Store per-frame in flight: upload buffer?
-        // - Where do cmdList and cmdAlloc fit?
-        bd->Fence->SetEventOnCompletion(bd->FenceLastSignaledValue, bd->FenceEvent);
-        ::WaitForSingleObject(bd->FenceEvent, INFINITE);
+        const UINT64 next = bd->FenceLastSignaledValue + 1;
+        if (FAILED(cmdQueue->Signal(bd->Fence, next)))
+            return;
+        bd->FenceLastSignaledValue = next;
+        if (FAILED(bd->Fence->SetEventOnCompletion(next, bd->FenceEvent)) ||
+            ::WaitForSingleObject(bd->FenceEvent, 180) != WAIT_OBJECT_0)
+            return;
+        const UINT64 completed = bd->Fence->GetCompletedValue();
+        if (completed == ~UINT64(0) || completed < next)
+            return;
+        bd->TextureUploadFailed = false;
 
         tex->SetStatus(ImTextureStatus_OK);
     }

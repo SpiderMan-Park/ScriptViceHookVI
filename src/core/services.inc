@@ -1,4 +1,5 @@
-// Included after registration.inc. Capabilities are fixed before any ASI loads.
+// Included after registration.inc. Manifest capabilities are fixed before
+// ASI load. The optional hot-reload capability is published separately.
 // A service can be polled from another thread. Publish only after initialization
 // and withdraw before deleting Core. Never hold this lock across plugin code.
 static std::mutex serviceMutex;
@@ -12,27 +13,19 @@ static bool HasCapability(std::string_view name) {
 }
 
 static const char* SessionHost() noexcept {
-    return g->portable ? "portable" : g->adapter ? "vise" : runner::Name(g->family);
+    return g->viceHost ? "vicehook" : g->portable ? "portable" : g->adapter ? "vise" : runner::Name(g->family);
 }
 
 static void PrepareServices() {
     const auto build = ApiGameBuild();
     auto& caps = g->capabilities;
-    caps = {"script_tick", "diagnostics", "claims", "messages"};
-    caps.emplace_back(std::string("host.") + SessionHost());
-    if (!g->adapter && !g->portable && g->family != runner::Family::None)
-        caps.emplace_back("host.integrated");
-    if (g->boundCount > 0) caps.emplace_back("natives");
-    if (!g->adapter) {
-        caps.emplace_back("keyboard");
-        caps.emplace_back("entities");
-        if (g->overlayAvailable) caps.emplace_back("present");
-    }
+    caps=plugins::Capabilities(SessionHost(),!g->portable && g->family!=runner::Family::None,
+        g->adapter!=nullptr,g->viceHost!=nullptr,g->boundCount>0,g->overlayAvailable);
     if (resources::Start(g->host.shviDir, build) == SHVI_OK) caps.emplace_back("resources");
     else SHVI_LOG("packs: service unavailable. Check the packs directory.");
     // Explicit portable hosts may inspect a local drop without starting any game adapter.
     const bool inspect=g->portable && mount::HasAssets(g->host.shviDir);
-    const auto status=g->earlyStage ? *g->earlyStage :
+    const auto status=g->viceHost ? SHVI_MOUNT_E_NOT_FOUND : g->earlyStage ? *g->earlyStage :
         inspect ? mount::StartAssets(g->host.shviDir,build) : mount::Start(g->host.shviDir,build);
     if (status==SHVI_OK) caps.emplace_back("mount");
     if (status!=SHVI_MOUNT_E_NOT_FOUND) {
@@ -76,7 +69,10 @@ static int ReadSession(shvi_session_v1* out) {
 
 static int ProbeCapability(const char* name) {
     std::lock_guard lock(serviceMutex);
-    return servicesVisible && name && strnlen_s(name, 128) < 128 && HasCapability(name);
+    if(!servicesVisible||!g||!name||strnlen_s(name,128)>=128)return 0;
+    if(std::string_view(name)=="script_cleanup")
+        return g->hot.cleanupAvailable.load()&&!g->guard.Latched();
+    return HasCapability(name);
 }
 static int ReadPlugin(std::uint32_t i, shvi_plugin_v1* out) {
     if (!out) return SHVI_E_INVALID_ARG;
@@ -102,6 +98,7 @@ static int ClaimName(void* module, const char* key, bool acquire) {
     auto owner = ModuleOf(module);
     if (!owner || (!KnownPlugin(owner) && (acquire || g->retiring.load() != owner))) return SHVI_E_INVALID_ARG;
     if (!key || !*key || strnlen_s(key, 96) >= 96) return SHVI_E_INVALID_ARG;
+    if (acquire && g->viceHost && std::string_view(key)=="time.scale")return SHVI_E_UNSUPPORTED;
     for (const char* p=key; *p; ++p)
         if (!(*p>='a' && *p<='z') && !(*p>='0' && *p<='9') && *p!='-' && *p!='_' && *p!='.')
             return SHVI_E_INVALID_ARG;
@@ -126,6 +123,7 @@ static const shvi_runtime_v1 runtimeServices{
 static void Reject(const std::wstring& name, const std::string& id, const std::string& version,
                    const std::string& reason) {
     PluginRecord r;
+    r.planRejected=true;
     r.name=name; r.id=id; r.version=version; r.reason=reason; r.rc=SHVI_E_UNSUPPORTED;
     SHVI_LOG("skipped %s: %s", Narrow(name).c_str(), reason.c_str());
     g->plugins.push_back(std::move(r));

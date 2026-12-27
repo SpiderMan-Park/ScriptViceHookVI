@@ -44,19 +44,42 @@ static int StopPortable() {
     if (!lock.owns_lock() || !callbackActive || !g || !g->portable ||
         busyTick || GetCurrentThreadId()!=portableThread) return SHVI_E_NOT_READY;
     vise_plugin_shutdown(&portableAdapter);
-    return SHVI_OK;
+    return g ? SHVI_E_FAILED : SHVI_OK;
 }
 static const shvi_host_v1 hostService{sizeof(shvi_host_v1),1,0,StartPortable,PortableTick,StopPortable};
 
 extern "C" __declspec(dllexport) const void* shvi_query_service(const char* name,uint32_t major) {
     if (!name || major!=1 || strnlen_s(name,128)>=128) return nullptr;
     const std::string_view service(name);
+    if (client::external.load(std::memory_order_acquire) &&
+        (service==SHVI_ENTITY_UPDATE_SERVICE || service==SHVI_ENTITY_LINK_SERVICE ||
+         service==SHVI_MOTION_BLUR_SERVICE ||
+         service==SHVI_HOST_SERVICE || service==SHVI_GAME_MOUNT_SERVICE ||
+         service==SHVI_MOUNT_SERVICE)) return nullptr;
+    if(service==SHVI_VISE_RUNTIME_SERVICE){
+        static const shvi_vise_runtime_v1 binding{sizeof(shvi_vise_runtime_v1),1,0,ViseGuest::Bind};
+        return ProbeCapability(SHVI_VISE_RUNTIME_SERVICE)?&binding:nullptr;
+    }
+    if (service==SHVI_VICE_SERVICE) return &vice_directory::api;
     if (service==SHVI_RUNTIME_SERVICE) return &runtimeServices;
     if (service==SHVI_RESOURCES_SERVICE) return resources::Api();
     if (service==SHVI_MOUNT_SERVICE) return mount::Api();
     if (service==SHVI_GAME_MOUNT_SERVICE) return game_mount::Api();
     if (service==SHVI_TOOLKIT_SERVICE) return &toolkitApi;
     if (service==SHVI_SOUND_SERVICE) return &soundApi;
+    if (service==SHVI_CAMERA_LEASE_SERVICE) return camera_lease::query();
+    if (service==SHVI_CAMERA_VIEW_SERVICE) return camera_lease::viewService();
+    if (service==SHVI_MOTION_BLUR_SERVICE) return &motion_fx::blurApi;
+    if (service==SHVI_MOTION_FX_SERVICE) return &motion_fx::api;
+    if (service==SHVI_FX_DIAG_SERVICE) return &motion_fx::diagApi;
+    if (service==SHVI_MOTION_SAMPLE_SERVICE) return &motion_sample::api;
+    if (service==SHVI_MOTION_CONTROL_SERVICE) return &motion_control::api;
+    if (service==SHVI_ENTITY_UPDATE_SERVICE) return &entity_update::api;
+    if (service==SHVI_PED_GROUP_SERVICE) return &ped_group::api;
+    if (service==SHVI_ENTITY_LINK_SERVICE) return &entity_link::api;
+    if (service==SHVI_SEGMENT_VISIBILITY_SERVICE) return &segment_visibility::api;
+    if (service==SHVI_SEGMENT_TARGETS_SERVICE) return &segment_visibility::targetsApi;
+    if (service==SHVI_SEGMENT_BUDGET_SERVICE) return &segment_visibility::budgetApi;
     if (service==SHVI_CANVAS_SERVICE) return &canvasApi;
     if (service==SHVI_MENU_SERVICE) return &menuApi;
     if (service==SHVI_CONTROLS_SERVICE) return &controlsApi;

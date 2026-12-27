@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "plugin_cost.h"
 #include <windows.h>
 #include <shvi/menu.h>
 #include <algorithm>
@@ -13,7 +14,7 @@
 namespace shvi {
 class PluginMenu {
     struct Item { shvi_menu_item spec; std::string label,options; };
-    struct Page { int id; void* owner; std::string name; std::vector<Item> items; };
+    struct Page { int id; void* owner; std::string name; std::vector<Item> items; cost::Ticket meter; };
     struct Action {int id,index,value;};
     std::vector<Page> pages_;
     std::deque<Action> queue_;
@@ -50,7 +51,7 @@ public:
     int Add(void* owner,const char* label){
         std::lock_guard guard(lock_);
         if(!owner||!text(label,128)||last_==INT_MAX||pages_.size()>=128)return 0;
-        pages_.push_back({++last_,owner,label,{}});++revision_;return last_;
+        pages_.push_back({++last_,owner,label,{},cost::bind(owner)});++revision_;return last_;
     }
     void* Owner(int id){std::lock_guard guard(lock_);auto p=find(id);return p?p->owner:nullptr;}
     int Append(int id,const shvi_menu_item* arg){
@@ -119,13 +120,16 @@ public:
         size_t n;
         {std::lock_guard guard(lock_);n=(std::min)(size_t(16),queue_.size());}
         while(n--){
+            cost::Ticket meter;
             Action a{};shvi_menu_fn fn=nullptr;void* ctx=nullptr;
             {std::lock_guard guard(lock_);
              if(queue_.empty())break;
              a=queue_.front();queue_.pop_front();
-             if(auto i=get(a.id,a.index)){fn=i->spec.callback;ctx=i->spec.context;}}
+             if(auto i=get(a.id,a.index)){fn=i->spec.callback;ctx=i->spec.context;meter=find(a.id)->meter;}}
             if(!fn)continue;
-            if(!invoke(fn,a,ctx)){std::lock_guard guard(lock_);remove(a.id);}
+            cost::Slice visit(meter);
+            const bool ok=invoke(fn,a,ctx);visit.finish();
+            if(!ok){std::lock_guard guard(lock_);remove(a.id);}
             if(after)after();
         }
     }

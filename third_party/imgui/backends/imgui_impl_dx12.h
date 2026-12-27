@@ -65,6 +65,9 @@ IMGUI_IMPL_API void     ImGui_ImplDX12_InvalidateDeviceObjects();
 
 // (Advanced) Use e.g. if you need to precisely control the timing of texture updates (e.g. for staged rendering), by setting ImDrawData::Textures = nullptr to handle this manually.
 IMGUI_IMPL_API void     ImGui_ImplDX12_UpdateTexture(ImTextureData* tex);
+IMGUI_IMPL_API bool     ImGui_ImplDX12_TextureUploadFailed();
+// Record an atlas copy before drawing. Caller owns *out_upload until its frame fence completes.
+IMGUI_IMPL_API void     ImGui_ImplDX12_UpdateTextureInFrame(ImTextureData* tex, ID3D12GraphicsCommandList* list, ID3D12Resource** out_upload);
 
 // [BETA] Selected render state data shared with callbacks.
 // This is temporarily stored in GetPlatformIO().Renderer_RenderState during the ImGui_ImplDX12_RenderDrawData() call.

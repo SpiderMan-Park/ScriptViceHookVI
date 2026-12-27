@@ -59,12 +59,16 @@ class TickGate {
 public:
     explicit TickGate(std::uint64_t minSpacingUs, std::uint64_t repinAfterUs = 250000)
         : spacing_(minSpacingUs), repin_(repinAfterUs) {}
-    bool Allow(std::uint32_t threadId, std::uint64_t nowUs) {
+    bool Allow(std::uint32_t threadId, std::uint64_t nowUs, bool followWorkers = false) {
         if (!pinned_) {
             pinned_ = true;
             thread_ = threadId;
         } else if (threadId != thread_) {
-            if (nowUs - last_ < repin_) return false;
+            // After loading the engine can move its script work to a
+            // different worker every frame. Waiting 250ms for a particular
+            // worker dropped up to six live frames, even with a healthy
+            // renderer. Keep the regular interval and the serial turn.
+            if (nowUs - last_ < (followWorkers ? spacing_ : repin_)) return false;
             thread_ = threadId;  // the pinned thread went quiet: follow the scripts
             ++repins_;
         } else if (nowUs - last_ < spacing_) {

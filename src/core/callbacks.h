@@ -12,12 +12,17 @@
 // Each call is SEH-guarded; a callback that faults is dropped (the same crash
 // isolation the fiber scheduler gives scripts) instead of taking the game down.
 #pragma once
+#include "plugin_cost.h"
 #include <windows.h>
 
 #include <atomic>
+#include <algorithm>
+#include <array>
+#include <span>
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include "frame_timing.h"
 #include <vector>
 
 namespace shvi {
@@ -30,7 +35,7 @@ public:
     bool Add(void* owner, Fn fn, void* user) {
         if (!fn) return false;
         std::lock_guard lock(mu_);
-        entries_.push_back({owner, fn, user, next_++});
+        entries_.push_back({owner, fn, user, next_++, cost::bind(owner)});
         return true;
     }
 
@@ -40,20 +45,42 @@ public:
     }
 
     void Run(A... a) { RunAfter(nullptr,a...); }
-    void RunAfter(void(*after)(),A... a) {
+    void RunAfter(void(*after)(),A... a) { Dispatch(after,nullptr,a...); }
+    void RunFiltered(bool(*allow)(void*),A... a) { Dispatch(nullptr,allow,a...); }
+private:
+    void Dispatch(void(*after)(),bool(*allow)(void*),A... a) {
         struct InFlight {
             std::atomic<int>& n;
             explicit InFlight(std::atomic<int>& c) : n(c) { n.fetch_add(1); }
             ~InFlight() { n.fetch_sub(1); }
         } inFlight(running_);  // counted before the snapshot is taken: see WaitIdle
-        std::vector<Entry> snapshot;
+        // Most sessions have only a few callbacks. Keep the snapshot stable
+        // through self-removal and nested delivery without allocating every tick.
+        std::array<Entry,8> small{};
+        std::vector<Entry> large;
+        std::span<const Entry> snapshot;
         {
             std::lock_guard lock(mu_);
-            snapshot = entries_;
+            if(entries_.size()<=small.size()){
+                std::copy(entries_.begin(),entries_.end(),small.begin());
+                snapshot={small.data(),entries_.size()};
+            }else{
+                large=entries_;
+                snapshot=large;
+            }
         }
         std::vector<std::uint64_t> failed;
         for (const Entry& e : snapshot) {
-            if (!Guarded(e.fn, a..., e.user)) failed.push_back(e.id);
+            if (allow && !allow(e.owner)) continue;
+            cost::Slice visit(e.meter);
+            const bool ok=Guarded(e.fn, a..., e.user);
+            const auto us=visit.finish();
+            if (!ok) failed.push_back(e.id);
+            if (sizeof...(A)==0 && timing::active()) {
+                const auto t=visit.start();
+                if (us>=8000) SHVI_LOG("[perf callback] t=%llu id=%llu us=%llu",
+                    t,static_cast<unsigned long long>(e.id),us);
+            }
             if(after)after();
         }
         if (failed.empty()) return;
@@ -66,6 +93,7 @@ public:
         });
     }
 
+public:
     void RemoveMatching(Fn fn, void* user) {
         std::lock_guard lock(mu_);
         std::erase_if(entries_,[=](const Entry& e){return e.fn==fn && e.user==user;});
@@ -94,6 +122,7 @@ private:
         Fn fn;
         void* user;
         std::uint64_t id;
+        cost::Ticket meter;
     };
 
     // No C++ objects in here: __try can't coexist with unwinding in one frame.

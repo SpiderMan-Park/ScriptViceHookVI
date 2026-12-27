@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(ScriptViceHookVI VERSION 2.0.0 LANGUAGES C CXX RC)
-set(SHVI_PRERELEASE "rc.8")
+set(SHVI_PRERELEASE "rc.12")
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8
    OR NOT MSVC_CXX_ARCHITECTURE_ID MATCHES "^(x64|X64|AMD64)$")
@@ -25,6 +25,7 @@ add_subdirectory(sdk)
 add_subdirectory(third_party)
 include(cmake/Resources.cmake)
 include(cmake/Runtime.cmake)
+include(cmake/ViceApi.cmake)
 
 if(BUILD_TESTING)
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/tests/CMakeLists.txt")

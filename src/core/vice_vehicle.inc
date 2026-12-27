@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Read-only VI compatibility queries. Vehicle mutations require a verifiable
+// part list and application result. Neither is exposed by this build's SDK.
+namespace vice_vehicle {
+using Key = std::uint32_t;
+using Model = std::uint64_t;
+using Text = std::string_view;
+struct Colour { Key part, rgb; };
+
+/* Numeric part / RGB mapping from the MIT-licensed ViceHook source,
+   revision 296720ae49d532964265d8c34fccac133ae66fa0, src/paintcolours.inc.
+   The following notice applies to that mapping.
+
+MIT License
+
+Copyright (c) 2026 Ethan Aldrich
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+constexpr Colour colours[] {
+    // Slot 1, 250 colours
+    {0x0088AA27u,0x404243u}, {0x0177D534u,0x466152u}, {0x01EEBE6Eu,0x3A4D39u}, {0x03F85266u,0xD4B044u},
+    {0x0525FDC8u,0x4ECCCFu}, {0x05A3E4CCu,0x50398Bu}, {0x05F909B9u,0xBFBA17u}, {0x0681CB9Fu,0x3C4152u},
+    {0x07A3461Bu,0x19B3B0u}, {0x0E333360u,0x359BA1u}, {0x0E61BAF4u,0x801830u}, {0x0F7C7B5Au,0x665B54u},
+    {0x10DE95E8u,0xBAB4A4u}, {0x1117C5C3u,0xDE6910u}, {0x134F66BBu,0x474747u}, {0x1365A79Cu,0xBD5246u},
+    {0x138B9F9Au,0x320B38u}, {0x14970B75u,0x282828u}, {0x14ABCE4Du,0x918264u}, {0x14C29F21u,0x294228u},
+    {0x14D2AB1Au,0x112D69u}, {0x157F8FF3u,0x862ECCu}, {0x157FCD3Bu,0xD6A97Cu}, {0x173040B9u,0xB381A0u},
+    {0x173EF2C3u,0x894B33u}, {0x197D0FBAu,0x9E8C77u}, {0x19CB288Bu,0x3DCCC7u}, {0x1A78412Eu,0xB4B4B4u},
+    {0x1B815BBBu,0x4A4C4Eu}, {0x1D7C207Bu,0xB2B2B7u}, {0x1E861CF6u,0x565758u}, {0x1E999670u,0xC8C8C8u},
+    {0x20D33389u,0x661313u}, {0x23167776u,0x690000u}, {0x239BD909u,0x7A7262u}, {0x23F1D8DCu,0x497987u},
+    {0x2418FCA6u,0xF56A2Au}, {0x2438D833u,0x113B00u}, {0x257582AAu,0x093B1Eu}, {0x2596CE73u,0x6D7B8Fu},
+    {0x2608962Fu,0x232323u}, {0x2675B0E2u,0xAB505Fu}, {0x275E256Fu,0x284357u}, {0x276BDEEDu,0x153951u},
+    {0x29CF1DB3u,0x822300u}, {0x2BF44EBCu,0x6F7278u}, {0x2C8B72D7u,0xAFAFAFu}, {0x2C91574Eu,0xA1896Cu},
+    {0x2E640DD9u,0x04451Au}, {0x2EDEA0C8u,0x8F481Fu}, {0x2EFF968Cu,0x826D58u}, {0x3036AE1Du,0x808181u},
+    {0x314DEFC9u,0x570900u}, {0x32968C19u,0x4A4D2Eu}, {0x3516E433u,0x9ABAC5u}, {0x361BF632u,0x6EB800u},
+    {0x3840C15Eu,0x8B8F63u}, {0x39406992u,0x363636u}, {0x3A459D93u,0x2E5444u}, {0x3A4D6C72u,0x8A0B00u},
+    {0x3B872673u,0x678900u}, {0x3B9A1162u,0xBF0606u}, {0x3DFE8433u,0x272B30u}, {0x3E3EEA12u,0xDECFB8u},
+    {0x3E481975u,0x923B41u}, {0x3F3E3A7Cu,0x706C66u}, {0x3FC84C40u,0x1F3E73u}, {0x3FE231DEu,0x56963Bu},
+    {0x3FFCB3B1u,0x996767u}, {0x418E40F8u,0x95A86Du}, {0x41CC5FB8u,0x585654u}, {0x438CAC5Du,0x7D7670u},
+    {0x43CE839Au,0x12298Cu}, {0x44D5621Du,0x12331Bu}, {0x47DE35D4u,0x004266u}, {0x49C807E4u,0xBEBEBEu},
+    {0x4C83CED3u,0x7E3C4Du}, {0x4CD87594u,0x0E316Du}, {0x4F9789C0u,0x8C785Au}, {0x502822FEu,0x074EB8u},
+    {0x505BD4F2u,0xD68383u}, {0x5087A284u,0xE6E6E6u}, {0x510954B4u,0x006F9Du}, {0x51F771C8u,0x6D6D6Du},
+    {0x54A6FB7Eu,0x777C87u}, {0x5515E1C3u,0x82828Au}, {0x56459CC4u,0x0D5713u}, {0x57AFBEA7u,0x37393Au},
+    {0x59346FD2u,0x442128u}, {0x596F7CC8u,0xD9A600u}, {0x5BBD5715u,0x730922u}, {0x5D38869Cu,0xBE8B8Fu},
+    {0x5D5124BAu,0x694832u}, {0x5FBF3C1Cu,0x8E9BA3u}, {0x61474F9Au,0x828A5Au}, {0x614ABBDAu,0x8C627Cu},
+    {0x6172A824u,0x8C601Du}, {0x61D5A6F9u,0xAB2503u}, {0x61F1E318u,0x001C32u}, {0x62290868u,0x333333u},
+    {0x62B625E5u,0xE05707u}, {0x62DF33C4u,0x585C39u}, {0x635D3720u,0x543713u}, {0x6530569Du,0x7D8B7Eu},
+    {0x654D1F6Eu,0x383430u}, {0x658DC47Du,0x001029u}, {0x65D69011u,0x526C8Du}, {0x66467C5Du,0x0D0D0Du},
+    {0x66FD17E2u,0x1C2F4Fu}, {0x68903D48u,0x264B1Cu}, {0x694847BAu,0x5BA3F0u}, {0x69ED2CABu,0x6F533Eu},
+    {0x6A3BE89Du,0x85612Cu}, {0x6AB16D19u,0x4BC415u}, {0x6B1ECEAFu,0x180026u}, {0x6BB296FBu,0x877868u},
+    {0x6CC0154Fu,0x453328u}, {0x6D133363u,0x85785Fu}, {0x6F59C0B2u,0x2F4233u}, {0x71160A1Bu,0xB3B9C9u},
+    {0x71D5A7C1u,0x40A756u}, {0x72668CCDu,0xBFB7A0u}, {0x72EEE50Fu,0x733F49u}, {0x74233E1Au,0x736B5Du},
+    {0x7454B305u,0x515459u}, {0x7490CBECu,0x34383Bu}, {0x752C021Du,0xCA3DCCu}, {0x7729B693u,0x7D0017u},
+    {0x78EAA137u,0x0637C2u}, {0x792EEEBAu,0x54285Eu}, {0x79A06BA6u,0xD40000u}, {0x7B78BA44u,0xF2DF90u},
+    {0x7BFB9F22u,0xDBD172u}, {0x7C31354Au,0x3B4E78u}, {0x7DA5B4ACu,0x0CA7C3u}, {0x866FA522u,0x3A4F5Eu},
+    {0x869CD2D6u,0x8C3B3Bu}, {0x892968D9u,0x459F25u}, {0x8A749055u,0x5C2504u}, {0x8BA49812u,0xBD4800u},
+    {0x8C3990B5u,0x3D2700u}, {0x8CFB11B8u,0xAB3F00u}, {0x8D9420DAu,0xB84F7Bu}, {0x8E082CEDu,0x2571DBu},
+    {0x8E1DCAAFu,0x5C4E42u}, {0x8EA87915u,0x784D18u}, {0x9340A8DEu,0x142A3Du}, {0x9430B655u,0x7D0046u},
+    {0x96224776u,0x524541u}, {0x966B4660u,0x2058C5u}, {0x969ABBE2u,0xD6D300u}, {0x989D66D3u,0x4F5C3Fu},
+    {0x990CE7C2u,0x6A6A6Au}, {0x9B994B7Fu,0x00403Au}, {0x9C0B115Fu,0x214537u}, {0x9E1E1446u,0x5F554Bu},
+    {0x9F673BE5u,0xAA250Eu}, {0xA1E96A4Au,0x82493Eu}, {0xA2338199u,0x57171Eu}, {0xA2AE2D6Bu,0x252525u},
+    {0xA2DEBB9Cu,0x0055C4u}, {0xA316FFB6u,0xAD9277u}, {0xA3AE179Fu,0x7F766Cu}, {0xA50AB1DCu,0x262626u},
+    {0xA6059488u,0x293851u}, {0xA7A10D62u,0x4A3A35u}, {0xA7C311C3u,0x98CC50u}, {0xA8273364u,0x943D03u},
+    {0xA833E999u,0x320642u}, {0xA87FFF63u,0xEB9617u}, {0xA988678Au,0x802D45u}, {0xAA7866E1u,0x002622u},
+    {0xABE0EC29u,0x006CABu}, {0xAD4290F0u,0xA08874u}, {0xAF1EDB67u,0x330000u}, {0xAF352A46u,0x6B8F85u},
+    {0xAFAD71CBu,0x2C567Au}, {0xB066EC38u,0x4D4427u}, {0xB0682DDCu,0x10214Au}, {0xB1F62457u,0x858585u},
+    {0xB2EDE82Bu,0x9E7242u}, {0xB30F97B1u,0x4F4F4Fu}, {0xB349D6CCu,0x4EC553u}, {0xB3ADF747u,0x646469u},
+    {0xB670925Eu,0x25282Eu}, {0xB80D69ADu,0x26491Cu}, {0xB8DA3D5Fu,0xF27E11u}, {0xB943B5BFu,0x001329u},
+    {0xB9E782BFu,0x000D14u}, {0xBAF7656Au,0x5F6E7Cu}, {0xBB998728u,0x7F776Cu}, {0xBD7415B9u,0x800120u},
+    {0xBDA71A55u,0x47783Cu}, {0xBFA83E59u,0x001C59u}, {0xBFB6F598u,0x781616u}, {0xC02BD035u,0x508DBFu},
+    {0xC1586A2Cu,0x2B537Cu}, {0xC2526BAEu,0xB31B37u}, {0xC27438E0u,0x0F357Du}, {0xC2BD872Eu,0xFFFFFFu},
+    {0xC35EFA36u,0x0E4B4Fu}, {0xC4ACCA07u,0xBFAA7Eu}, {0xC4BCAA99u,0x646464u}, {0xC81779DAu,0x5A5A5Au},
+    {0xC81FFF72u,0x5D4837u}, {0xC8265B41u,0xD0CECEu}, {0xCB800FD6u,0x6B5651u}, {0xCD86A693u,0xFDCB18u},
+    {0xCE935115u,0xC5613Cu}, {0xCED4EDC4u,0xE6A216u}, {0xD0638528u,0xFFDA04u}, {0xD187571Au,0x9E0000u},
+    {0xD31AEDCBu,0xA65872u}, {0xD43F646Du,0xA63283u}, {0xD4B3A5AEu,0xCC8B4Eu}, {0xD5E940F5u,0x07143Du},
+    {0xD69017F8u,0x363029u}, {0xDA790579u,0x9C000Eu}, {0xDCCA8861u,0x7DA674u}, {0xDCD2081Cu,0xA7B580u},
+    {0xDDFA2323u,0x475C47u}, {0xE2116DE3u,0xB8A582u}, {0xE36DD8FDu,0xA2CFEDu}, {0xE3D8A161u,0x332F59u},
+    {0xE40A35BDu,0x1B6BC7u}, {0xE42BF6E2u,0x1F1F1Fu}, {0xE432B221u,0x7F3715u}, {0xE594E85Cu,0x3E627Au},
+    {0xE6A372A0u,0x998D73u}, {0xE85507FAu,0xB35286u}, {0xE87064D0u,0x00999Cu}, {0xE8988F08u,0x323B47u},
+    {0xE8DBEC0Bu,0x423825u}, {0xEC172BA9u,0xD7D7D7u}, {0xEE24D6A3u,0xB3364Au}, {0xEE414FF7u,0x418503u},
+    {0xF057CF86u,0x61815Eu}, {0xF14E1BEDu,0xFEAE1Du}, {0xF2990AF1u,0x8D9FB8u}, {0xF2CC5457u,0x1E2042u},
+    {0xF2E0D1BBu,0x384054u}, {0xF3FC00AEu,0x107DF0u}, {0xF49574DEu,0x4F4B49u}, {0xF4D16FC0u,0x9E8868u},
+    {0xF6685000u,0x99695Au}, {0xF66AEC36u,0x23292Eu}, {0xFEBBDA53u,0xDB2C7Bu}, {0xFEBF844Cu,0x18A6C9u},
+    {0xFEDD881Bu,0x7A6B58u}, {0xFF4309B9u,0x55301Fu},
+    // Slot 2, 250 colours
+    {0x011C9F39u,0x384054u}, {0x044E4378u,0xD9A600u}, {0x05B44650u,0x0055C4u}, {0x064B8ECEu,0x153951u},
+    {0x06D3423Fu,0x107DF0u}, {0x07ECD5CFu,0x466152u}, {0x085A81BCu,0x95A86Du}, {0x0A96EB89u,0x4D4427u},
+    {0x0BF03B37u,0x694832u}, {0x0FAEDAE1u,0x85785Fu}, {0x0FC79444u,0x442128u}, {0x105D7DB0u,0x858585u},
+    {0x107436E8u,0x330000u}, {0x10D66CBBu,0x2C567Au}, {0x16A7AE43u,0x112D69u}, {0x1846F39Fu,0x323B47u},
+    {0x18FBFA78u,0x214537u}, {0x191327A8u,0x113B00u}, {0x1A667908u,0xA7B580u}, {0x1A933E08u,0x3D2700u},
+    {0x1B03E709u,0x001C59u}, {0x1C4D6E23u,0xF27E11u}, {0x1C5D4514u,0x85612Cu}, {0x1E35CA4Cu,0xA63283u},
+    {0x1ED8005Du,0x363636u}, {0x1F35FB33u,0x9E7242u}, {0x2051B25Cu,0x733F49u}, {0x21746069u,0xF56A2Au},
+    {0x244BC12Eu,0x0E316Du}, {0x25A353D1u,0x294228u}, {0x25B29E1Au,0x453328u}, {0x28FB53D8u,0x001029u},
+    {0x2934B92Bu,0xA65872u}, {0x2AE9D21Fu,0x524541u}, {0x2CE4BE39u,0x781616u}, {0x2D037391u,0xF2DF90u},
+    {0x2D7D5C99u,0x54285Eu}, {0x2E60A1AEu,0x877868u}, {0x31062011u,0x2B537Cu}, {0x31C34EF5u,0x475C47u},
+    {0x32C766DFu,0xB8A582u}, {0x3374454Au,0x565758u}, {0x33FF3268u,0x646469u}, {0x344A0DC4u,0x4A4D2Eu},
+    {0x34A64536u,0x82828Au}, {0x3517E08Eu,0x55301Fu}, {0x38D99B7Au,0x00403Au}, {0x3A8DD707u,0x333333u},
+    {0x3CD5933Au,0x894B33u}, {0x3ED8A94Fu,0x1F3E73u}, {0x3EDBC045u,0xAB505Fu}, {0x3F362F75u,0x272B30u},
+    {0x41439184u,0x862ECCu}, {0x42AE9738u,0x074EB8u}, {0x43E35EF6u,0x3A4F5Eu}, {0x4423078Fu,0x9C000Eu},
+    {0x457536F7u,0xFEAE1Du}, {0x46C6EC5Fu,0xFDCB18u}, {0x47CEAE71u,0x0D5713u}, {0x49E55965u,0x1F1F1Fu},
+    {0x4A085218u,0xFFFFFFu}, {0x4BB45515u,0x9E0000u}, {0x4C1C4657u,0x82493Eu}, {0x4E006F00u,0x2E5444u},
+    {0x4F78E916u,0x5D4837u}, {0x50408D07u,0x8C601Du}, {0x524436C9u,0x4F4F4Fu}, {0x52E21FD4u,0x8A0B00u},
+    {0x540EB0C1u,0xE6A216u}, {0x54F438DEu,0x0637C2u}, {0x56149F0Du,0x918264u}, {0x56572E71u,0xBFB7A0u},
+    {0x57E64A65u,0x6F7278u}, {0x5910592Bu,0x423825u}, {0x5CE0A654u,0x4F4B49u}, {0x5E8AB81Au,0x690000u},
+    {0x5F6E052Eu,0xCA3DCCu}, {0x60E580C9u,0x57171Eu}, {0x622CF88Du,0xD68383u}, {0x62CC3F04u,0xBE8B8Fu},
+    {0x631AFAA3u,0x001329u}, {0x64EF9512u,0x293851u}, {0x64FF092Du,0x004266u}, {0x6561BE4Au,0x736B5Du},
+    {0x65CADCF1u,0x8C627Cu}, {0x65D069BCu,0x180026u}, {0x6605E29Cu,0x784D18u}, {0x667F2D32u,0xAB3F00u},
+    {0x66B5A69Cu,0x526C8Du}, {0x6772583Fu,0x98CC50u}, {0x67E48B62u,0x47783Cu}, {0x687EB740u,0x0E4B4Fu},
+    {0x69D39214u,0x7A6B58u}, {0x6A958D8Du,0x777C87u}, {0x6A9C0D86u,0x822300u}, {0x6B5A001Bu,0x04451Au},
+    {0x6B934C96u,0x8C3B3Bu}, {0x6C00F3ADu,0x00999Cu}, {0x6EB5B144u,0x543713u}, {0x6FCE941Bu,0x7A7262u},
+    {0x702344E0u,0xAA250Eu}, {0x70DB26ECu,0x363029u}, {0x70DC03A2u,0xBFAA7Eu}, {0x71EF15AAu,0x99695Au},
+    {0x728270C9u,0x6D6D6Du}, {0x72F3A38Bu,0x828A5Au}, {0x744BAAD9u,0x923B41u}, {0x752BB940u,0x284357u},
+    {0x753657EBu,0x808181u}, {0x7720C58Fu,0x404243u}, {0x77A37244u,0xD0CECEu}, {0x78ACCDA9u,0x264B1Cu},
+    {0x790835C5u,0x320B38u}, {0x79A472C2u,0x4A3A35u}, {0x7A41B7CCu,0x8D9FB8u}, {0x7A6F82B0u,0x6F533Eu},
+    {0x7AE7A0D0u,0x50398Bu}, {0x7B586ADCu,0x4ECCCFu}, {0x7CF262C3u,0x7D7670u}, {0x7E9463CEu,0x56963Bu},
+    {0x7F5A616Au,0x7DA674u}, {0x80EACA15u,0x7D8B7Eu}, {0x81C4E214u,0x570900u}, {0x8229FDECu,0x4F5C3Fu},
+    {0x82DF2C4Eu,0x232323u}, {0x843FDD2Eu,0x515459u}, {0x872B4FF5u,0x6A6A6Au}, {0x8766EAC7u,0x12298Cu},
+    {0x8800BF9Cu,0x383430u}, {0x887D37F6u,0x26491Cu}, {0x890D1919u,0x282828u}, {0x89D1EF20u,0x006F9Du},
+    {0x8A3F7313u,0xB381A0u}, {0x8A68498Du,0xD4B044u}, {0x8A85C40Cu,0x998D73u}, {0x8B022C1Eu,0x678900u},
+    {0x8CD7DD98u,0x730922u}, {0x8E1C9FAFu,0xA1896Cu}, {0x8EAC8545u,0xA2CFEDu}, {0x8F848CD6u,0x8B8F63u},
+    {0x9124142Fu,0x18A6C9u}, {0x922C8958u,0x5A5A5Au}, {0x94203CC7u,0xAB2503u}, {0x945349EDu,0x497987u},
+    {0x947835E4u,0x34383Bu}, {0x951FFD01u,0xD6D300u}, {0x97DE97EBu,0xEB9617u}, {0x9821ACC2u,0x40A756u},
+    {0x998CF13Fu,0xBEBEBEu}, {0x99E29EA8u,0x2F4233u}, {0x9A730A03u,0x5C2504u}, {0x9B3B3DDAu,0x23292Eu},
+    {0x9C13EBE7u,0x474747u}, {0x9C2FC61Cu,0xFFDA04u}, {0x9D0AE525u,0x508DBFu}, {0x9D90773Bu,0x459F25u},
+    {0xA07943BDu,0x25282Eu}, {0xA0C3D5BBu,0xAD9277u}, {0xA0F9191Cu,0x12331Bu}, {0xA18151E5u,0x706C66u},
+    {0xA2AEC9A1u,0xDBD172u}, {0xA3990B46u,0x6B5651u}, {0xA55D7F75u,0x7F766Cu}, {0xA5E0125Eu,0x1E2042u},
+    {0xA659CD5Eu,0xDE6910u}, {0xA7B99F9Fu,0x2058C5u}, {0xA7EDF552u,0x646464u}, {0xA8F08B1Eu,0x801830u},
+    {0xA999392Eu,0xBFBA17u}, {0xAB344CFAu,0x5F6E7Cu}, {0xAB682E19u,0xD7D7D7u}, {0xAB7351E8u,0x5F554Bu},
+    {0xAC1BB631u,0x002622u}, {0xAC649BFDu,0x8F481Fu}, {0xAD5A869Au,0xB35286u}, {0xADC06840u,0x19B3B0u},
+    {0xAF0D8228u,0x093B1Eu}, {0xAF0E6F65u,0x320642u}, {0xB0A8AB70u,0xC8C8C8u}, {0xB2185159u,0x000D14u},
+    {0xB273ED6Au,0x2571DBu}, {0xB385497Cu,0xB3364Au}, {0xB4201F65u,0x61815Eu}, {0xB5D9A2ACu,0x0D0D0Du},
+    {0xB6549A8Du,0xBAB4A4u}, {0xB908BE77u,0x9E8C77u}, {0xB96FD8E4u,0xCC8B4Eu}, {0xB988D765u,0x3E627Au},
+    {0xB99E692Au,0x3A4D39u}, {0xB9A94310u,0xAFAFAFu}, {0xBA7211A7u,0x802D45u}, {0xBAF781A1u,0x1B6BC7u},
+    {0xBCF24390u,0x8C785Au}, {0xBF1BFB79u,0x4EC553u}, {0xBF212F72u,0x07143Du}, {0xC0C206A0u,0x6D7B8Fu},
+    {0xC1B36E55u,0x001C32u}, {0xC2029337u,0x943D03u}, {0xC20A5949u,0x661313u}, {0xC2C3900Du,0x826D58u},
+    {0xC3101D79u,0x996767u}, {0xC49002FAu,0xDECFB8u}, {0xC5C3FCAAu,0xD40000u}, {0xC79A8943u,0x7D0017u},
+    {0xC7ED2F32u,0x5C4E42u}, {0xC8DF32ABu,0x142A3Du}, {0xC8F2C638u,0x418503u}, {0xCAAEFF7Du,0x0F357Du},
+    {0xCB9C855Du,0xE6E6E6u}, {0xCF6081C4u,0x332F59u}, {0xCFA08DDAu,0x8E9BA3u}, {0xCFB2612Eu,0x10214Au},
+    {0xD37B9131u,0xBD5246u}, {0xD4AB1C72u,0x4A4C4Eu}, {0xD6D987EFu,0xD6A97Cu}, {0xD725ACF0u,0x5BA3F0u},
+    {0xD7D547E7u,0x7F3715u}, {0xD8704786u,0x665B54u}, {0xD963B4EAu,0x585654u}, {0xD9A5BF8Au,0x0CA7C3u},
+    {0xD9BAA472u,0xDB2C7Bu}, {0xDB13EA2Bu,0xBF0606u}, {0xDC021223u,0x3B4E78u}, {0xDC254714u,0xBD4800u},
+    {0xDCADEA2Fu,0x6EB800u}, {0xDDF13A52u,0xB4B4B4u}, {0xE1B8D815u,0xC5613Cu}, {0xE54D4EA7u,0x7D0046u},
+    {0xE6246BAAu,0x7F776Cu}, {0xE6A826E5u,0x7E3C4Du}, {0xE76ABBD4u,0x3C4152u}, {0xE775A937u,0xB31B37u},
+    {0xEAC7F831u,0x37393Au}, {0xEC6A476Bu,0xA08874u}, {0xEC7BB3C2u,0xB3B9C9u}, {0xECD99D6Du,0x3DCCC7u},
+    {0xEF111FEEu,0x1C2F4Fu}, {0xEFB518DEu,0xB2B2B7u}, {0xF01D0703u,0x006CABu}, {0xF16181FCu,0xE05707u},
+    {0xF1C31C49u,0x9ABAC5u}, {0xF5EC980Bu,0x585C39u}, {0xF76CB1C4u,0x4BC415u}, {0xF8D3107Eu,0x6B8F85u},
+    {0xF93E918Eu,0x9E8868u}, {0xFA2344A3u,0x359BA1u}, {0xFA3E35A5u,0x800120u}, {0xFD1DBA6Fu,0xB84F7Bu},
+    {0xFDF2E4C0u,0x262626u}, {0xFF685B03u,0x252525u},
+    // Slot 3, 250 colours
+    {0x0062CA27u,0xB31B37u}, {0x01AE64DFu,0x730922u}, {0x01AFF672u,0x1C2F4Fu}, {0x048DAA6Du,0x7F3715u},
+    {0x04917E18u,0x23292Eu}, {0x07126057u,0x384054u}, {0x08BB60DFu,0x5F6E7Cu}, {0x08CEC714u,0xD7D7D7u},
+    {0x0A920AFAu,0xF2DF90u}, {0x0B1FD64Eu,0xBF0606u}, {0x0BEE09A5u,0x6A6A6Au}, {0x0CD574C8u,0x515459u},
+    {0x0E525EA0u,0x7F766Cu}, {0x0E6CC399u,0x85785Fu}, {0x10F44428u,0x04451Au}, {0x158CDA7Du,0x2F4233u},
+    {0x1647C1A4u,0x9C000Eu}, {0x186C4FFBu,0x459F25u}, {0x19A7A24Eu,0x9ABAC5u}, {0x1CFB0D03u,0x0E316Du},
+    {0x1E233A1Cu,0x7E3C4Du}, {0x1E5A0D9Cu,0x7D7670u}, {0x1F3C3B6Cu,0x1B6BC7u}, {0x1F5F512Du,0x7D0046u},
+    {0x2001C8D5u,0x113B00u}, {0x20737AEAu,0x9E0000u}, {0x2187A68Bu,0x8B8F63u}, {0x225EC477u,0x404243u},
+    {0x243AAE5Au,0xD6A97Cu}, {0x265F1A5Bu,0xD68383u}, {0x2817FFB6u,0x26491Cu}, {0x2819CCC5u,0x8C601Du},
+    {0x2AD02F71u,0xAB2503u}, {0x2B264BC0u,0x3A4D39u}, {0x2D9D5F0Fu,0x252525u}, {0x2DD87225u,0x3A4F5Eu},
+    {0x307A5D75u,0xCA3DCCu}, {0x313D5DB7u,0x10214Au}, {0x336A1AC4u,0x7D8B7Eu}, {0x33B68E73u,0x264B1Cu},
+    {0x34A02115u,0x4F5C3Fu}, {0x34C94611u,0x826D58u}, {0x34EEEA29u,0x877868u}, {0x356F6A5Fu,0x000D14u},
+    {0x363ABFE3u,0x001029u}, {0x378F5C9Cu,0x466152u}, {0x37962719u,0xEB9617u}, {0x3996186Du,0x781616u},
+    {0x39D8F2E7u,0x2B537Cu}, {0x3A46AB6Bu,0xE6E6E6u}, {0x3A4E8D7Bu,0x585654u}, {0x3C6EB8F6u,0xBE8B8Fu},
+    {0x3D26D82Fu,0x50398Bu}, {0x3D68E042u,0xBD4800u}, {0x3E2AF096u,0xAFAFAFu}, {0x4062CC34u,0x733F49u},
+    {0x41B4936Au,0x6D6D6Du}, {0x431AFBFFu,0x508DBFu}, {0x44C62E9Au,0x19B3B0u}, {0x45A7E7C3u,0x570900u},
+    {0x45F85364u,0x858585u}, {0x482A59C8u,0x7D0017u}, {0x482B465Cu,0x0D5713u}, {0x4841724Fu,0x006CABu},
+    {0x49A9AAB2u,0xAB505Fu}, {0x4A7BC1F5u,0x8D9FB8u}, {0x4B20C1B7u,0xFDCB18u}, {0x4C9E8A9Au,0xDBD172u},
+    {0x4DD5EE06u,0x800120u}, {0x4F4BF9B6u,0x802D45u}, {0x51C78E8Bu,0x646464u}, {0x5289AA5Bu,0x001329u},
+    {0x52A95BCFu,0x82828Au}, {0x548F496Au,0xB2B2B7u}, {0x55ADF132u,0x862ECCu}, {0x55C0CC93u,0x8F481Fu},
+    {0x55E290C4u,0x8C785Au}, {0x58BE07DCu,0xB4B4B4u}, {0x59D6C304u,0x543713u}, {0x5A98C924u,0x5A5A5Au},
+    {0x5B20628Au,0x418503u}, {0x5BDE3106u,0xA2CFEDu}, {0x5EC5A5ACu,0x95A86Du}, {0x614A4490u,0x3C4152u},
+    {0x6291ABDBu,0x272B30u}, {0x62CA56C1u,0x153951u}, {0x652B6977u,0xC5613Cu}, {0x66016D1Fu,0xBFBA17u},
+    {0x668E8909u,0x2C567Au}, {0x676945E4u,0x4F4B49u}, {0x67819080u,0x3D2700u}, {0x68A10A17u,0x6B8F85u},
+    {0x6ABB69AFu,0x526C8Du}, {0x6AFEF336u,0x25282Eu}, {0x6B95190Du,0x0E4B4Fu}, {0x6CF93A95u,0x998D73u},
+    {0x6E5AEB6Fu,0x3B4E78u}, {0x6F25C06Fu,0x8C3B3Bu}, {0x6F755041u,0x00999Cu}, {0x6F8EEF73u,0xA7B580u},
+    {0x702EC7A7u,0xD40000u}, {0x7107F59Eu,0x423825u}, {0x7119C639u,0xFEAE1Du}, {0x72403A4Au,0xB8A582u},
+    {0x728EA0B2u,0x943D03u}, {0x72931D75u,0x284357u}, {0x72D898C2u,0xAB3F00u}, {0x741BF860u,0x180026u},
+    {0x7648689Du,0x7F776Cu}, {0x76A90001u,0x293851u}, {0x79514D14u,0x320642u}, {0x796DF66Bu,0x801830u},
+    {0x79C1404Au,0xB3B9C9u}, {0x7A6A6A53u,0x5F554Bu}, {0x7B676564u,0x359BA1u}, {0x7B7DF45Bu,0x5C4E42u},
+    {0x7B9B2D2Du,0x002622u}, {0x7C023A8Eu,0x5D4837u}, {0x7C7EC504u,0x1F3E73u}, {0x7E606291u,0x2571DBu},
+    {0x7F291C99u,0x9E8868u}, {0x7F6E9427u,0xD0CECEu}, {0x7FA54615u,0x112D69u}, {0x809E3994u,0x784D18u},
+    {0x812FA758u,0x6F533Eu}, {0x81C515E4u,0x7A7262u}, {0x82F2032Fu,0x9E7242u}, {0x83AF6202u,0x85612Cu},
+    {0x842585E2u,0x107DF0u}, {0x85156B0Eu,0xD4B044u}, {0x87E079BCu,0x9E8C77u}, {0x8901C494u,0x661313u},
+    {0x8A091758u,0x004266u}, {0x8A4C0A6Eu,0xBAB4A4u}, {0x8EB1BAA8u,0xE6A216u}, {0x8F8F0A7Du,0xAA250Eu},
+    {0x912C28B4u,0x330000u}, {0x93BAB7D0u,0x55301Fu}, {0x9497DFF5u,0x5C2504u}, {0x954F4FA0u,0xA65872u},
+    {0x95B4871Cu,0x8A0B00u}, {0x96FDE657u,0x918264u}, {0x9747000Du,0xF27E11u}, {0x97D884FFu,0x4D4427u},
+    {0x99A40985u,0x37393Au}, {0x9A0DE49Du,0xF56A2Au}, {0x9A3AE731u,0x57171Eu}, {0x9A54E8D9u,0xD6D300u},
+    {0x9B9A63ABu,0x678900u}, {0x9BBC8C9Du,0xDB2C7Bu}, {0x9BBE690Eu,0x8E9BA3u}, {0x9BFB47D1u,0x074EB8u},
+    {0x9BFF8387u,0x894B33u}, {0x9C84CBD9u,0x665B54u}, {0xA09C7271u,0x333333u}, {0xA15650DEu,0x8C627Cu},
+    {0xA167023Du,0x40A756u}, {0xA1D7801Cu,0x736B5Du}, {0xA1E15536u,0x5BA3F0u}, {0xA543AB7Au,0xDE6910u},
+    {0xA5A3CD40u,0xCC8B4Eu}, {0xA6561F0Au,0x18A6C9u}, {0xA69F780Bu,0x07143Du}, {0xA77A8082u,0x34383Bu},
+    {0xA7F75E87u,0x00403Au}, {0xA82E0F0Eu,0xAD9277u}, {0xA9188516u,0xC8C8C8u}, {0xAA1256FCu,0x706C66u},
+    {0xAA5EB1E2u,0x12298Cu}, {0xAAE53090u,0x0CA7C3u}, {0xAB6D7BF8u,0x54285Eu}, {0xABB22305u,0x0637C2u},
+    {0xAC18577Cu,0xBD5246u}, {0xAF9F907Bu,0x99695Au}, {0xB1803350u,0x320B38u}, {0xB2C1A7B8u,0x4A3A35u},
+    {0xB42C783Bu,0x12331Bu}, {0xB4F4A733u,0x2058C5u}, {0xB5DA385Eu,0x4BC415u}, {0xB63945C4u,0x001C59u},
+    {0xB6870A44u,0x6EB800u}, {0xB80ED87Cu,0x4A4C4Eu}, {0xB903030Cu,0x6F7278u}, {0xBB743BDBu,0x808181u},
+    {0xBC84F305u,0x690000u}, {0xBFA7ECCBu,0x56963Bu}, {0xC03DA894u,0x47783Cu}, {0xC1AEBB45u,0x0F357Du},
+    {0xC438456Cu,0x777C87u}, {0xC480E68Fu,0x497987u}, {0xC4DA4CE7u,0xA63283u}, {0xC507558Du,0xBFB7A0u},
+    {0xC5271276u,0xB84F7Bu}, {0xC528F206u,0x363636u}, {0xC54D278Cu,0x524541u}, {0xC554D8FCu,0x646469u},
+    {0xC5E06403u,0x7A6B58u}, {0xC62F7141u,0x4EC553u}, {0xC7B90E94u,0x585C39u}, {0xC8C0623Fu,0x6D7B8Fu},
+    {0xCB250D8Bu,0x0055C4u}, {0xCD5ECA20u,0x3DCCC7u}, {0xCE33033Bu,0x4F4F4Fu}, {0xCEA3E29Au,0xD9A600u},
+    {0xCFC5011Du,0x2E5444u}, {0xD00E9986u,0x383430u}, {0xD101A3BBu,0x4A4D2Eu}, {0xD2416CF0u,0x3E627Au},
+    {0xD2436EF3u,0xBFAA7Eu}, {0xD41E1826u,0xDECFB8u}, {0xD49CABA6u,0x694832u}, {0xD4CE85EBu,0x1E2042u},
+    {0xD68D0DE8u,0x0D0D0Du}, {0xD74C2D24u,0x453328u}, {0xDAA709C4u,0x828A5Au}, {0xDCAF6916u,0xA1896Cu},
+    {0xDD8C0E46u,0xB3364Au}, {0xDE1C213Du,0x363029u}, {0xDED03729u,0x82493Eu}, {0xE2FB0D24u,0x4ECCCFu},
+    {0xE35A6019u,0x294228u}, {0xE488E978u,0x142A3Du}, {0xE5507718u,0xFFDA04u}, {0xE573DB7Fu,0x006F9Du},
+    {0xE6830D51u,0xA08874u}, {0xE6B673CEu,0x6B5651u}, {0xE839BB27u,0xBEBEBEu}, {0xE86F7E5Eu,0x282828u},
+    {0xEA9DF385u,0x262626u}, {0xEB105CB5u,0x323B47u}, {0xEB65CE2Cu,0xB381A0u}, {0xEB6ECEC7u,0x442128u},
+    {0xEBBABD84u,0xB35286u}, {0xEBFA60C1u,0xFFFFFFu}, {0xEC7BFE7Au,0x474747u}, {0xED6213F1u,0x214537u},
+    {0xF0EBCD08u,0x475C47u}, {0xF138DC34u,0x232323u}, {0xF1C8AE67u,0x61815Eu}, {0xF283743Eu,0x093B1Eu},
+    {0xF47CB47Bu,0x332F59u}, {0xF5191D57u,0x565758u}, {0xF80FAB2Bu,0x7DA674u}, {0xF896B305u,0x996767u},
+    {0xF975591Bu,0xE05707u}, {0xFA7A218Eu,0x822300u}, {0xFBF8ED9Cu,0x98CC50u}, {0xFCE54C98u,0x1F1F1Fu},
+    {0xFE7FCB14u,0x923B41u}, {0xFF805380u,0x001C32u},
+    // Slot 4, 59 colours
+    {0x0149A726u,0xB3B9C9u}, {0x065AA600u,0x6B5651u}, {0x07259033u,0xB4B4B4u}, {0x0964D648u,0xFEAE1Du},
+    {0x1132D570u,0xBF0606u}, {0x1F928D91u,0x232323u}, {0x2133B4CFu,0xD9A600u}, {0x249D00ACu,0x1C2F4Fu},
+    {0x27A29910u,0x56963Bu}, {0x2C8CB179u,0x0D0D0Du}, {0x2EAEB651u,0xD7D7D7u}, {0x2F36D291u,0xE6E6E6u},
+    {0x3428ACDBu,0x0D5713u}, {0x342E1BF9u,0xDB2C7Bu}, {0x36C9349Bu,0x001329u}, {0x3CA48CD0u,0x330000u},
+    {0x3F1EB7AAu,0xE6A216u}, {0x3FCA752Fu,0xB35286u}, {0x43BEEEF5u,0xD0CECEu}, {0x48FEACDDu,0x730922u},
+    {0x4C0570B9u,0x25282Eu}, {0x4DEAF235u,0x6F7278u}, {0x51500EFDu,0x320B38u}, {0x536CA685u,0x323B47u},
+    {0x57651A6Au,0xBFAA7Eu}, {0x599601FDu,0x1F1F1Fu}, {0x5DEEDB0Eu,0xEB9617u}, {0x5E7FDDE4u,0x153951u},
+    {0x63909D0Bu,0xDBD172u}, {0x67FF847Au,0x497987u}, {0x6F3D88AEu,0xD6D300u}, {0x702128F8u,0x2058C5u},
+    {0x7569733Cu,0xD68383u}, {0x7CCAF49Cu,0x9E8868u}, {0x7D787491u,0xBAB4A4u}, {0x87641314u,0x294228u},
+    {0x89E0C48Fu,0x363636u}, {0x8D9683A5u,0x112D69u}, {0x9EFC21CFu,0x001C59u}, {0xA0B199BDu,0x661313u},
+    {0xA27B628Au,0x6D7B8Fu}, {0xA494BB2Au,0x284357u}, {0xB0777B9Au,0x9C000Eu}, {0xB1F751EEu,0xAA250Eu},
+    {0xB31671BBu,0x418503u}, {0xBC8E2B32u,0x800120u}, {0xCB8C090Eu,0x262626u}, {0xDC09A1ADu,0x4F4B49u},
+    {0xDFECC070u,0x9E0000u}, {0xE11FF508u,0xF27E11u}, {0xE30DAFD0u,0xAB3F00u}, {0xE4A6CBA8u,0x006CABu},
+    {0xF17AB9BEu,0xB381A0u}, {0xF3BF7FEBu,0xFFFFFFu}, {0xF558809Au,0x690000u}, {0xFA175F9Eu,0x2B537Cu},
+    {0xFD5A426Bu,0xC8C8C8u}, {0xFF1F7F9Du,0xAB2503u}, {0xFF4207FBu,0x85785Fu},
+    // Slot 5, 21 colours
+    {0x02DF1B60u,0x07143Du}, {0x0B86B4C5u,0xB4B4B4u}, {0x122060EEu,0xE6E6E6u}, {0x1E550446u,0x284357u},
+    {0x2B1A5023u,0xDE6910u}, {0x31379053u,0xD0CECEu}, {0x33FDCD7Bu,0xD7D7D7u}, {0x36FFC5A6u,0x2B537Cu},
+    {0x5919CE0Au,0x262626u}, {0x69CE6634u,0xF27E11u}, {0x6D284CD5u,0x323B47u}, {0x6E18CB31u,0x418503u},
+    {0x705072E4u,0xB3B9C9u}, {0x7964C601u,0xBD4800u}, {0x7BE17D9Eu,0x383430u}, {0x88136D40u,0x0D0D0Du},
+    {0x921FA3EEu,0x232323u}, {0xB6D369D0u,0x6D7B8Fu}, {0xBBAE5B21u,0x363636u}, {0xC21E9CD8u,0x25282Eu},
+    {0xE5F221EFu,0x8A0B00u},
+};
+constexpr unsigned offsets[]{0, 250, 500, 750, 809, 830};
+static_assert(std::size(colours) == offsets[5]);
+
+static bool published() {
+    std::lock_guard lock(serviceMutex);
+    return vice_world::published();
+}
+
+struct Lab { double l, a, b; };
+static Lab toLab(Key rgb) {
+    // sRGB -> linear light -> CIE XYZ (D65 white point) -> CIELAB.
+    const auto channel = [](Key word) {
+        const double s = (word & 0xFFu) / 255.0;
+        return s <= .04045 ? s / 12.92 : std::pow((s + .055) / 1.055, 2.4);
+    };
+    const auto axis = [](double v) {
+        constexpr double delta = 6.0 / 29.0;
+        return v > delta*delta*delta ? std::cbrt(v) : v / (3.0*delta*delta) + 4.0/29.0;
+    };
+    const auto red = channel(rgb >> 16), green = channel(rgb >> 8), blue = channel(rgb);
+    const auto x = axis((red*.4124564 + green*.3575761 + blue*.1804375) / .95047);
+    const auto y = axis(red*.2126729 + green*.7151522 + blue*.0721750);
+    const auto z = axis((red*.0193339 + green*.1191920 + blue*.9503041) / 1.08883);
+    return {116*y - 16, 500*(x-y), 200*(y-z)};
+}
+static bool nearest(int slot, Key rgb, Key* part, Key* colour, float* distance) {
+    if (slot < 1 || slot > 5 || !published()) return false;
+    static const auto palette = [] {
+        std::array<Lab, std::size(colours)> result{};
+        for (unsigned i = 0; i < result.size(); ++i) result[i] = toLab(colours[i].rgb);
+        return result;
+    }();
+    const auto point = toLab(rgb);
+    unsigned best = offsets[slot - 1];
+    double least = (std::numeric_limits<double>::max)();
+    for (unsigned i = best; i < offsets[slot]; ++i) {
+        const auto dL = point.l - palette[i].l, da = point.a - palette[i].a, db = point.b - palette[i].b;
+        const auto d2 = dL*dL + da*da + db*db;
+        if (d2 < least) { best = i; least = d2; }
+    }
+    if (part) *part = colours[best].part;
+    if (colour) *colour = colours[best].rgb;
+    if (distance) *distance = static_cast<float>(std::sqrt(least));
+    return true;
+}
+
+struct Part {
+    bool modelList{};
+    std::vector<Model> models;
+    std::vector<std::pair<Key, float>> values;
+};
+struct Catalogue {
+    std::unordered_map<Key, Part> rows;
+    bool fits{}, fields{};
+};
+static std::optional<Key> hex(Text text) {
+    if (text.empty() || text.size() > 8) return {};
+    Key n{};
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, n, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+    return n;
+}
+static bool parse(Text body, Text kind, Catalogue& out) {
+    if (body.starts_with("\xef\xbb\xbf")) body.remove_prefix(3);
+    const auto doc = json::Parser(body, true).Run(nullptr);
+    using Type = json::Value::Kind;
+    if (!doc || doc->kind != Type::Array || doc->items.empty()) return false;
+    Catalogue parsed;
+    for (const auto& entry : doc->items) {
+        const auto* id = entry.Get("key");
+        const auto* type = entry.Get("kind");
+        if (!entry.IsObject() || !id || !id->IsString() || id->str.size() != 8 ||
+            (type && type->StringOr({}) != kind)) return false;
+        for (auto field : {"kind", "key", "models", "values"}) {
+            if (std::count_if(entry.members.begin(), entry.members.end(),
+                [&](const auto& p) { return p.first == field; }) > 1) return false;
+        }
+        const auto key = hex(id->str);
+        if (!key || !*key || out.rows.contains(*key)) return false;
+        auto [it, fresh] = parsed.rows.try_emplace(*key);
+        if (!fresh) return false;
+        auto& part = it->second;
+        if (const auto* models = entry.Get("models")) {
+            if (models->kind != Type::Array) return false;
+            for (const auto& model : models->items) {
+                if (!model.IsString() || model.str.empty() || model.str.find('\0') != Text::npos) return false;
+                const auto hash = script::Mm3(model.str);
+                if (!hash) return false;
+                part.models.push_back(hash);
+            }
+            // Only an explicitly empty array identifies a common part.
+            part.modelList = true;
+            parsed.fits = true;
+        }
+        if (const auto* values = entry.Get("values")) {
+            if (!values->IsObject()) return false;
+            for (const auto& [field, v] : values->members) {
+                if (v.kind != Type::Number || field.empty() || field.find('\0') != Text::npos) return false;
+                const auto hash = hex(field).value_or(script::Joaat(field));
+                if (!hash || std::any_of(part.values.begin(), part.values.end(),
+                    [&](const auto& prior) { return prior.first == hash; })) return false;
+                float number{};
+                const auto end = v.str.data() + v.str.size();
+                const auto value = std::from_chars(v.str.data(), end, number);
+                if (value.ec != std::errc{} || value.ptr != end || !std::isfinite(number)) return false;
+                part.values.emplace_back(hash, number);
+                parsed.fields = true;
+            }
+        }
+    }
+    out.rows.merge(parsed.rows);
+    out.fits = out.fits || parsed.fits;
+    out.fields = out.fields || parsed.fields;
+    return true;
+}
+
+// Only consume a pre-existing cache for this exact game build. Do not
+// start an exporter, create files, follow reparse points or use another
+// version's data. The caller supplies no filenames.
+static Catalogue readCache() {
+    Catalogue data;
+    std::array<wchar_t, 1024> root{};
+    const auto chars = GetEnvironmentVariableW(L"LOCALAPPDATA", root.data(), static_cast<DWORD>(root.size()));
+    if (!chars || chars >= root.size()) return data;
+    const auto dir = std::wstring(root.data(), chars) + L"\\ViceHook\\cache\\catalog\\1794606036\\";
+    for (const bool paint : {false, true}) {
+        const auto path = dir + (paint ? L"paint.json" : L"part.json");
+        vice_config::Parents parents;
+        if (!parents.pin(path)) continue;
+        vice_config::Image image;
+        if (vice_config::snapshot(path, image) == vice_config::Result::ok && !image.text.empty())
+            parse(image.text, paint ? "paint" : "part", data);
+    }
+    return data;
+}
+static Catalogue catalogue;
+static std::once_flag catalogueOnce;
+static void prepare() {
+    if (!published()) return;
+    std::call_once(catalogueOnce, [] {
+        try { catalogue = readCache(); }
+        catch (...) { catalogue = {}; }
+    });
+}
+static const Part* lookup(Key key) {
+    if (!key || !published()) return nullptr;
+    prepare();
+    const auto& rows = catalogue.rows;
+    const auto it = rows.find(key);
+    return it == rows.end() ? nullptr : &it->second;
+}
+} // namespace vice_vehicle
+
+static int ViceVehicleFeature(std::string_view key) try {
+    using namespace vice_vehicle;
+    if (key == "getVehicleParts" || key == "addVehiclePart" || key == "removeVehiclePart" ||
+        key == "vehiclePaintNearest") return 0;
+    if (key == "paintNearest") return published();
+    if (key != "vehicleModFits" && key != "vehiclePartValue") return -1;
+    if (!published()) return 0;
+    prepare();
+    if (key == "vehiclePartValue") return catalogue.fields;
+    std::lock_guard lock(serviceMutex);
+    return vice_world::published() && catalogue.fits && vice_world::bound("IS_ENTITY_A_VEHICLE") &&
+        vice_world::bound("GET_ENTITY_MODEL") && vice_world::bound("DOES_ENTITY_EXIST");
+} catch (...) { return 0; }
+
+SHVIX int vehicleModFits(shvi_entity_ref vehicle, std::uint32_t part) try {
+    if (!vehicle.lo || !vice_world::ready()) return -1;
+    const auto* info = vice_vehicle::lookup(part);
+    if (!info || !info->modelList) return -1;
+    vice_world::Turn turn;
+    const auto id = motion_sample::identityOf(vehicle);
+    std::uint64_t ok{}, model{};
+    if (!id || !toolkit::call("DOES_ENTITY_EXIST", {vehicle.lo, vehicle.hi}, ok) || motionFxFlag(ok) != 1 ||
+        !toolkit::call("IS_ENTITY_A_VEHICLE", {vehicle.lo, vehicle.hi}, ok) || motionFxFlag(ok) != 1 ||
+        !toolkit::call("GET_ENTITY_MODEL", {vehicle.lo, vehicle.hi}, model) || !model ||
+        !turn.live() || motion_sample::identityOf(vehicle) != id) return -1;
+    const auto& models = info->models;
+    return models.empty() || std::find(models.begin(), models.end(), model) != models.end();
+} catch (...) { return -1; }
+
+SHVIX int vehiclePartValue(std::uint32_t part, std::uint32_t field, float* out) try {
+    const auto* info = vice_vehicle::lookup(part);
+    if (!info) return 0;
+    for (const auto& [hash, value] : info->values) if (field == hash) {
+        if (out) *out = value;
+        return 1;
+    }
+    return 0;
+} catch (...) { return 0; }
+
+SHVIX int paintNearest(int slot, std::uint32_t rgb, std::uint32_t* part,
+                       std::uint32_t* colour, float* distance) try {
+    return vice_vehicle::nearest(slot, rgb, part, colour, distance);
+} catch (...) { return 0; }
+
+// The two native part setters have void results and reject some presets.
+// No supported native enumerates the installed parts. A successful dispatch
+// would not prove the requested part was accepted. Never issue a blind edit.
+SHVIX int getVehicleParts(shvi_entity_ref, std::uint32_t*, int) { return -1; }
+SHVIX int addVehiclePart(shvi_entity_ref, std::uint32_t) { return 0; }
+SHVIX int removeVehiclePart(shvi_entity_ref, std::uint32_t) { return 0; }
+SHVIX int vehiclePaintNearest(shvi_entity_ref, int slot, std::uint32_t rgb,
+    std::uint32_t* part, std::uint32_t* colour, float* distance) {
+    // SDK callers still get the nearest palette entry on application failure.
+    paintNearest(slot, rgb, part, colour, distance);
+    return 0;
+}

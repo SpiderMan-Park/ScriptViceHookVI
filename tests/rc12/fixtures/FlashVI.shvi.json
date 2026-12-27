@@ -1,0 +1,9 @@
+{
+  "id": "hero.flashvi",
+  "version": "2.4.0",
+  "api": "vise",
+  "minAbi": "1.18",
+  "gameBuild": 1794606036,
+  "capabilities": ["host.integrated", "shvi.vise.runtime", "script_tick", "claims", "keyboard", "natives", "entities", "present"],
+  "dependencies": { "superhero.menu": "1.2.0" }
+}

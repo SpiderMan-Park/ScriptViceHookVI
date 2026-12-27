@@ -368,7 +368,10 @@ Handle Verify(Catalog& c, File& f, const std::wstring& path, std::vector<unsigne
             const View key(f.info.path);
             if (key.starts_with("stream/")) {
                 const uint32_t type = key.ends_with(".zkit") ? 0x1f03 : key.ends_with(".zdd") ? 0x1fb1 :
-                                      key.ends_with(".zfid") ? 0x1f0b : 0x1f6a;
+                                      key.ends_with(".zfid") ? 0x1f0b : key.ends_with(".zcd") ? 0x1f41 : 0x1f6a;
+                if(type==0x1f41)
+                    Require(count==f.stamp.bytes&&game_mount::ClipPage(key,buffer.data(),count),
+                            SHVI_MOUNT_E_INTEGRITY,"Invalid ClipStore page or dictionary index.");
                 Require(!std::memcmp(buffer.data(),"RSC8",4) && !std::memcmp(buffer.data()+4,&type,4),
                         SHVI_MOUNT_E_INTEGRITY,"Wrong Scarlett resource signature or type.");
             } else {

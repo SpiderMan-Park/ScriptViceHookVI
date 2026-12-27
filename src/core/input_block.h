@@ -12,6 +12,7 @@
 // never strands the player.
 #pragma once
 #include <atomic>
+#include <bit>
 #include <cstdint>
 
 namespace shvi::input {
@@ -32,12 +33,21 @@ public:
         return true;
     }
     void Request(std::uint32_t flags) { next_ |= flags & kBlockAll; }
+    void RequestPad(std::uint32_t mask) noexcept { padPending_=mask; }
+    std::uint32_t MaskedPad(std::uint64_t now, bool* live=nullptr) const noexcept {
+        const auto p=padPublished_.load(std::memory_order_acquire);
+        const bool active=p!=0 && now-(p>>20)<kLapseMs;
+        if(live)*live=active;
+        return active?static_cast<std::uint32_t>(p&0xfffffu):0;
+    }
     // Game thread, at the end of a tick: what was asked this tick holds until the next one.
     void Publish(std::uint64_t nowMs) {
         for (int i=0;i<4;++i) {
             active_[i].store(keys_[i],std::memory_order_relaxed);
             keys_[i]=0;
         }
+        padPublished_.store((nowMs<<20)|(padPending_&0xfffffu),std::memory_order_release);
+        padPending_=0;
         published_.store((nowMs << 8) | next_, std::memory_order_release);
         next_ = 0;
     }
@@ -48,6 +58,8 @@ public:
             keys_[i]=0;
             active_[i].store(0,std::memory_order_relaxed);
         }
+        padPending_=0;
+        padPublished_.store(0, std::memory_order_release);
         published_.store(0, std::memory_order_relaxed);
     }
     // Any thread (the hooks). One atomic word holds both flags and time, so they always match.
@@ -63,8 +75,17 @@ public:
                (active_[vk/64].load(std::memory_order_relaxed)&(std::uint64_t{1}<<(vk%64)))!=0;
     }
     std::uint32_t Pending() const { return next_; }
+    // Read only on the publishing script thread, before Publish clears the
+    // frame's requests. The host handles its own key and pad release latches.
+    template<class Send> void ForEachPendingKey(Send send) const {
+        for(int i=0;i<4;++i)
+            for(auto remaining=keys_[i];remaining;remaining&=remaining-1)
+                send(i*64+std::countr_zero(remaining));
+    }
 
 private:
+    std::uint32_t padPending_{};
+    std::atomic<std::uint64_t> padPublished_{};
     std::uint64_t keys_[4]{};
     std::atomic<std::uint64_t> active_[4]{};
     std::uint32_t next_ = 0;                 // asked during the current tick
@@ -73,11 +94,16 @@ private:
 
 // The process-wide block the hooks read.
 BlockState& State();
+using HostKey=bool(*)(int);
+void ExternalReader(HostKey read);
+std::uint32_t PollPad(std::uint32_t index, void* state);
 
 // Hooks GetAsyncKeyState (user32) and XInputGetState (xinput1_4 from System32, and xinput1_3 /
 // xinput9_1_0 when loaded). Returns the flags that can be blocked (0: none). Logs what it hooked.
 std::uint32_t Install();
 // What Install could hook.
 std::uint32_t Supported();
+// Caller must check the foreground game window before and after reading.
+bool PhysicalKeyDown(int vk);
 
 }  // namespace shvi::input

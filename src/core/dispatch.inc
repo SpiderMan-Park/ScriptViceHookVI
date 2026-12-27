@@ -9,13 +9,9 @@ struct Staging {
     void* fiber=nullptr;
 };
 thread_local Staging staging;
-thread_local int canvasDepth=0;
-void closeClip(){
-    draw::Item i;i.kind=draw::Item::Kind::ClipPop;
-    draw::List().AddShape(std::move(i));--canvasDepth;
-}
 void ResetDispatch(){
-    while(canvasDepth>0)closeClip();
+    vice_layers::finish();
+    draw::List().CloseClips();
     staging={};
     if(g && g->profile)g->profile->EndScriptContexts();
 }
@@ -54,7 +50,8 @@ void ApiNativePush64(uint64_t value) {
     if(!s.pending||s.n>=std::size(s.args)){s.error=SHVI_E_INVALID_ARG;return;}
     s.args[s.n++]=value;
 }
-uint64_t* ApiNativeCall() {
+HMODULE ModuleOf(const void* address);
+__declspec(noinline) uint64_t* ApiNativeCall() {
     auto& s=staging;
     std::memset(s.result,0,sizeof s.result);
     const auto* extension=optional::Lookup(s.hash);
@@ -73,7 +70,11 @@ uint64_t* ApiNativeCall() {
         else s={};
         return s.result;
     }
-    if(g->adapter){
+    if(g->adapter||g->viceHost){
+        if(g->viceHost && (!g->guard.Allowed()||g->scriptTid.load()!=GetCurrentThreadId())){
+            s.error=SHVI_E_BLOCKED;return s.result;
+        }
+        if(g->viceHost&&!g->bound.contains(s.hash)){s.error=SHVI_E_UNSUPPORTED;return s.result;}
         if(s.hash==EngineHash("UI_DRAW_RECT")&&s.n==5){
             draw::Rect(shvi_u2f(s.args[0]),shvi_u2f(s.args[1]),shvi_u2f(s.args[2]),shvi_u2f(s.args[3]),static_cast<uint32_t>(s.args[4]));
         }else if(s.hash==EngineHash("UI_DRAW_TEXT")&&s.n==7&&s.args[0]){
@@ -83,6 +84,13 @@ uint64_t* ApiNativeCall() {
             s.result[0]=Joaat(reinterpret_cast<const char*>(s.args[0]));
         }else{
             auto id=db::Embedded().Id(s.hash);
+            if(g->viceHost){
+                // Local guard + preflight still own the decision; a public host
+                // must never turn an unverified ground step into a successful one.
+                s.error=g->profile->NativePreflight(s.hash,s.hash,s.args,s.n);
+                if(s.error==SHVI_OK)s.error=g->viceCalls.invoke(g->viceHost,id,s.args,s.n,s.result);
+                return s.result;
+            }
             if(!id||!g->adapterNatives){s.error=SHVI_E_UNSUPPORTED;return s.result;}
             vise_native_ctx_v1 packet{};packet.size=sizeof packet;packet.arg_count=s.n;
             std::memcpy(packet.args,s.args,s.n*sizeof(uint64_t));
@@ -94,11 +102,33 @@ uint64_t* ApiNativeCall() {
     }
     if(!g->invoker||!g->guard.Allowed()){s.error=SHVI_E_BLOCKED;return s.result;}
     if(!g->invoker->HasMapped(s.hash)){s.error=SHVI_E_UNSUPPORTED;return s.result;}
+    // Reject before starting the invocation. No cached arguments, no replay.
+    const auto mapped=g->crossmap.size()?g->crossmap.Map(s.hash):s.hash;
+    s.error=g->profile->NativePreflight(s.hash,mapped,s.args,s.n);
+    if(s.error!=SHVI_OK)return s.result;
     g->invoker->Begin(s.hash);
     for(size_t i=0;i<s.n;++i)g->invoker->Push64(s.args[i]);
     const auto* ret=g->invoker->Call();
-    if(!ret||g->invoker->LastCallFailed())s.error=SHVI_E_FAILED;
-    else std::memcpy(s.result,ret,sizeof s.result);
+    if(!ret||g->invoker->LastCallFailed()){
+        s.error=SHVI_E_FAILED;
+        // Diagnose failed transport checks without making another native
+        // call. Report the immediate caller, never a guessed plugin owner.
+        if(s.n==2 && (s.hash==EngineHash("IS_PED_GETTING_INTO_A_VEHICLE") ||
+                      s.hash==EngineHash("IS_PED_ENTERING_ANY_TRANSPORT"))){
+            const auto module=ModuleOf(_ReturnAddress());
+            wchar_t path[MAX_PATH]{};
+            char label[MAX_PATH*3]{};
+            const auto size=module?GetModuleFileNameW(module,path,MAX_PATH):0u;
+            if(size && size<MAX_PATH){
+                const wchar_t* name=path;
+                for(auto p=path;*p;++p)if(*p==L'\\'||*p==L'/')name=p+1;
+                if(!WideCharToMultiByte(CP_UTF8,0,name,-1,label,sizeof(label),nullptr,nullptr))label[0]=0;
+            }
+            SHVI_LOG("transport-check: failed query=%s caller=%s ref=%llx/%llx",
+                     s.hash==EngineHash("IS_PED_ENTERING_ANY_TRANSPORT")?"transport":"vehicle",
+                     label[0]?label:"unknown",s.args[0],s.args[1]);
+        }
+    }else std::memcpy(s.result,ret,sizeof s.result);
     return s.result;
 }
 int ApiNativeExists(uint64_t key) {

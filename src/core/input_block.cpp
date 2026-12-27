@@ -1,4 +1,5 @@
 #include "input_block.h"
+#include "vice_input.h"
 
 #include "log.h"
 
@@ -16,6 +17,7 @@ using KeyFn = SHORT(WINAPI*)(int);
 using PadFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 
 BlockState g_state;
+std::atomic<HostKey> g_external{};
 std::atomic<std::uint32_t> g_supported{0};  // set once by Install, read by input_block calls
 KeyFn g_key = nullptr;  // the original GetAsyncKeyState once hooked
 
@@ -30,12 +32,29 @@ SHORT WINAPI HookKey(int vk) { return g_state.BlocksKey(vk,GetTickCount64()) ? 0
 // fills the same XINPUT_STATE): each needs its own original.
 constexpr int kPadSlots = 5;
 PadFn g_pad[kPadSlots] = {};
+thread_local bool samplingPad=false;
+vice_input::ReleaseLatch padGate[XUSER_MAX_COUNT]{};
 
 template <int I>
 DWORD WINAPI HookPad(DWORD user, XINPUT_STATE* state) {
     DWORD r = g_pad[I](user, state);
-    // Sticks, triggers and the other buttons still reach the game.
-    if (r == ERROR_SUCCESS && state && Blocked(kBlockPadNav)) state->Gamepad.wButtons &= ~kPadNavButtons;
+    if (user>=XUSER_MAX_COUNT || samplingPad) return r;
+    if (r!=ERROR_SUCCESS || !state) {
+        if (r==ERROR_DEVICE_NOT_CONNECTED) padGate[user].held.store(0, std::memory_order_relaxed);
+        return r;
+    }
+    auto& p=state->Gamepad;
+    bool live=false;
+    const auto mask=g_state.MaskedPad(GetTickCount64(),&live);
+    const auto physical=std::uint32_t(p.wButtons)|(p.bLeftTrigger>XINPUT_GAMEPAD_TRIGGER_THRESHOLD?0x10000u:0u)|
+        (p.bRightTrigger>XINPUT_GAMEPAD_TRIGGER_THRESHOLD?0x20000u:0u);
+    const auto filtered=padGate[user].filter(physical,mask,live);
+    if (Blocked(kBlockPadNav)) p.wButtons &= ~kPadNavButtons;
+    p.wButtons &= static_cast<WORD>(~filtered);
+    if (filtered & 0x10000u) p.bLeftTrigger=0;
+    if (filtered & 0x20000u) p.bRightTrigger=0;
+    if (filtered & 0x40000u) p.sThumbLX=p.sThumbLY=0;
+    if (filtered & 0x80000u) p.sThumbRX=p.sThumbRY=0;
     return r;
 }
 constexpr PadFn kPadHooks[kPadSlots] = {HookPad<0>, HookPad<1>, HookPad<2>, HookPad<3>, HookPad<4>};
@@ -82,9 +101,24 @@ std::wstring SystemDll(const wchar_t* name) {
 }  // namespace
 
 BlockState& State() { return g_state; }
-std::uint32_t Supported() { return g_supported.load(); }
+void ExternalReader(HostKey read) { g_external.store(read,std::memory_order_release); }
+std::uint32_t PollPad(std::uint32_t index, void* state) {
+    // The integrated ASI reads the host's merged pad through getPadState.
+    if(g_external.load(std::memory_order_acquire))return ERROR_DEVICE_NOT_CONNECTED;
+    struct Sample { bool prev=samplingPad; Sample(){samplingPad=true;} ~Sample(){samplingPad=prev;} } sample;
+    return XInputGetState(index,static_cast<XINPUT_STATE*>(state));
+}
+std::uint32_t Supported() { return g_external.load(std::memory_order_acquire)?kBlockAll:g_supported.load(); }
+
+bool PhysicalKeyDown(int vk) {
+    if (vk < 1 || vk > 254) return false;
+    if(const auto host=g_external.load(std::memory_order_acquire))return host(vk);
+    const auto read = (Supported() & kBlockKeyboard) ? g_key : &GetAsyncKeyState;
+    return read && (read(vk) & 0x8000) != 0;
+}
 
 std::uint32_t Install() {
+    if(g_external.load(std::memory_order_acquire))return kBlockAll;
     static bool done = false;
     if (done) return g_supported.load();
     done = true;

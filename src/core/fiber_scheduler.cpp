@@ -47,11 +47,12 @@ FiberScheduler::~FiberScheduler() {
         if (s->fiber && s->fiber != GetCurrentFiber()) DeleteFiber(s->fiber);
 }
 
-int FiberScheduler::Add(void* owner, ScriptFn fn, void* user, std::size_t stackSize) {
+int FiberScheduler::Add(void* owner, ScriptFn fn, void* user, std::size_t stackSize, cost::Ticket meter) {
     auto s = std::make_unique<Script>();
     std::lock_guard lock(mutex_);
     int id = nextId_++;
     *s = Script{id, owner, fn, user, stackSize};
+    s->meter=meter?std::move(meter):cost::bind(owner);
     s->sched = this;
     pending_.push_back(std::move(s));
     return id;
@@ -134,7 +135,9 @@ void FiberScheduler::Tick() {
             }
         }
         t_current = s;
+        cost::Slice visit(s->meter);
         SwitchToFiber(s->fiber);
+        visit.finish();
         t_current = nullptr;
         if(boundary_)boundary_();
     }

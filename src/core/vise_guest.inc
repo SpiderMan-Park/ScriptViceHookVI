@@ -1,4 +1,4 @@
-// VISE 1.0-1.4 guest subset. Only a sidecar with api="vise" selects this path.
+// VISE 1.10 guest table. Individual services are capability gated.
 // The external-host adapter in adapter.inc works in the opposite direction.
 struct ViseGuest {
     struct Slot {
@@ -8,7 +8,23 @@ struct ViseGuest {
         ULONGLONG last{};
     };
     HMODULE owner{};
-    shvi_vise_host_v14 table{};
+    // A guest can request the existing SDK only on its own init stack.
+    // Access through a named service avoids changing the VISE 1.4 prefix.
+    inline static thread_local ViseGuest* opening=nullptr;
+    bool usesRuntime{};
+    static const shvi_api* Bind(const void* tableAddress,void* caller) noexcept {
+        auto* v=opening;
+        // SHVI_THIS_MODULE is usually a module-local anchor, not an HMODULE.
+        if(!v||!v->owner||!caller||initializingModule!=v->owner||!v->accepting||
+           ModuleOf(caller)!=v->owner||
+           tableAddress!=&v->api||!g||g->guard.Latched()||!HasCapability(SHVI_VISE_RUNTIME_SERVICE))
+            return nullptr;
+        v->usesRuntime=true;
+        return &g_api;
+    }
+    cost::Ticket costTicket;
+    shvi_vise_host_v110 host{};
+    shvi_vise_host_v14& table=host.v14;
     shvi_vise_host_v12& extension=table.v13.v12;
     vise_host_api_v1& api=extension.base;
     struct UiSlot {
@@ -56,7 +72,9 @@ struct ViseGuest {
         const auto saved=staging;
         staging={};
         const bool blocked=std::exchange(guestNoYield,true);
+        cost::Slice visit(static_cast<ViseGuest*>(h.guest)->costTicket);
         const bool ok=TryEvent(h,m);
+        visit.finish();
         guestNoYield=blocked;
         ResetDispatch();
         staging=saved;
@@ -81,8 +99,31 @@ struct ViseGuest {
     }
 #include "vise_tasks.inc"
 
-    static void VISE_CALL Log(void*, vise_log_level_t, vise_str_view_t message) {
-        if (message.data) SHVI_LOG("[vise] %.*s", static_cast<int>(std::min<size_t>(message.len, 1024)),message.data);
+    static void VISE_CALL Log(void*, vise_log_level_t level, vise_str_view_t message) {
+        if(message.data)log::WriteMessage(static_cast<uint32_t>(level),message.data,message.len);
+    }
+    struct Reader { shvi_vise_log_line_fn deliver; void* user; };
+    static bool HistoryLine(void* user,uint64_t seq,uint32_t level,const char* data,size_t len) {
+        const auto* reader=static_cast<Reader*>(user);
+        __try {
+            reader->deliver(reader->user,seq,static_cast<vise_log_level_t>(level),{data,len});
+            return true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+    static vise_status_t VISE_CALL ReadLog(void* ctx,uint64_t after,shvi_vise_log_line_fn fn,
+                                          void* user,uint64_t* last) {
+        if(last)*last=after;
+        if(!ctx||!last||!fn)return VISE_ERR_INVALID_ARG;
+        Reader reader{fn,user};
+        return log::ReadHistory(after,HistoryLine,&reader,last)?VISE_OK:VISE_ERR_UNAVAILABLE;
+    }
+    static vise_status_t VISE_CALL NoHandle(void*,vise_handle_t) {
+        return VISE_ERR_NOT_SUPPORTED;
+    }
+    template<class Descriptor>
+    static vise_status_t VISE_CALL NoService(void*,const Descriptor*,vise_handle_t* out) {
+        if(out)*out={};
+        return VISE_ERR_NOT_SUPPORTED;
     }
     static vise_status_t VISE_CALL Register(void* p, vise_tick_fn fn, void* user, vise_handle_t* out) {
         if (out) *out={};
@@ -187,7 +228,8 @@ struct ViseGuest {
             *out=Image(p,&image)==VISE_OK;
             return VISE_OK;
         }
-        *out=n=="script_tick" || n=="events" || n=="fibers" ||
+        *out=n=="script_tick" || n=="events" || n=="fibers" || n=="log_read" ||
+             (n==SHVI_VISE_RUNTIME_SERVICE && HasCapability(n) && !g->guard.Latched()) ||
              (n=="keyboard" && HasCapability("keyboard")) ||
              (n=="natives" && HasCapability("natives") && !g->guard.Latched()) ||
              ((n=="overlay" || n=="overlay_draw") && HasCapability("present"));
@@ -244,8 +286,8 @@ struct ViseGuest {
             ResetDispatch();
         }
     }
-    explicit ViseGuest(HMODULE m):owner(m),generation(nextGeneration++) {
-        api.size=sizeof(table); api.abi_major=1; api.abi_minor=4; api.ctx=this;
+    explicit ViseGuest(HMODULE m):owner(m),costTicket(cost::bind(m)),generation(nextGeneration++) {
+        api.size=sizeof(host); api.abi_major=1; api.abi_minor=10; api.ctx=this;
         api.log=Log; api.register_tick=Register; api.unregister_tick=Unregister;
         api.query_capability=Capability; api.invoke_native=Invoke; api.resolve_native_name=Resolve;
         api.register_ui=RegisterUi; api.unregister_ui=UnregisterUi;
@@ -261,6 +303,13 @@ struct ViseGuest {
         table.unregister_hud=UnregisterHud;
         table.register_key=RegisterKey;
         table.unregister_key=UnregisterKey;
+        host.register_pause_entry=NoService<vise_pause_entry_desc_v1>;
+        host.unregister_pause_entry=NoHandle;
+        host.set_pause_page_active=[](void*,vise_handle_t,int32_t){return VISE_ERR_NOT_SUPPORTED;};
+        host.return_to_pause_entry=NoHandle;
+        host.register_hook=NoService<vise_hook_desc_v1>;
+        host.unregister_hook=NoHandle;
+        host.read_log=ReadLog;
         api.invoke_interface=[](void*,uint32_t,uint32_t,vise_native_ctx_v1*) { return VISE_ERR_NOT_SUPPORTED; };
         info.size=sizeof(info);
     }
@@ -269,10 +318,15 @@ struct ViseGuest {
     }
     int Start(vise_plugin_entry_fn init, PresentBinding attach=overlay::RegisterPresent,
               PresentBinding remove=overlay::UnregisterPresent) {
+        // Reject nested and duplicate initialization before opening an event
+        // owner. Cleanup on a failed reentry must never tear down a live guest.
+        if(!init || opening || accepting || initialized) return SHVI_E_NOT_READY;
         __try {
             g->events.Open(events,generation);
             accepting=true;
+            opening=this;
             const auto result=init(&api,&info);
+            opening=nullptr;
             accepting=false;
             if (result!=VISE_OK) {
                 Stop();
@@ -302,6 +356,7 @@ struct ViseGuest {
             }
             return SHVI_OK;
         } __except(EXCEPTION_EXECUTE_HANDLER) {
+            if(opening==this)opening=nullptr;
             accepting=false;
             Stop();
             return SHVI_E_FAILED;

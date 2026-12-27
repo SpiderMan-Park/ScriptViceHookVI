@@ -1,4 +1,4 @@
-// Private Larp offline build. Static, game-specific MIT resource adapters.
+// Offline Larp and VODKA build. Static, game-specific MIT resource adapters.
 // Only pinned sources from the validated loose mod folders reach this backend.
 #include "game_mount.h"
 #include "game_mount_session.h"
@@ -122,7 +122,7 @@ std::optional<int> Start(const std::wstring& root, uint32_t build, uintptr_t ima
         auto& live = *new Live;
         active.store(&live,std::memory_order_release);
         if (!image || build != profiles::scarlett.build || !Exclusive(root)) {
-            live.session.Fail("Requires the supported Larp title and no VISE Core or VFS installation.");
+            live.session.Fail("Requires the supported Scarlett title and no VISE Core or VFS installation.");
             return SHVI_E_UNSUPPORTED;
         }
         const int rc = mount::StartAssets(root,build);

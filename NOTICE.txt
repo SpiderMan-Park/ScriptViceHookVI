@@ -1,4 +1,10 @@
-ScriptViceHookVI 2.0.0-rc.8 | Local offline test
+ScriptViceHookVI 2.0.0-rc.12 | Local offline test
+R12 integrates a VISE 1.10 host table, a private SHVI 1.18 runtime binding,
+and additional documented API adapters for offline use. Feature availability
+depends on the host and game build. This is an independent compatibility
+project. It is not an official ViceHook release.
+The VISE 1.10 reference header and license are under sdk/compat/vise110.
+The corresponding source includes local changes made 2026-12-27.
 ScriptViceHookVI for Windows x64. Offline use only. Provided without warranty.
 https://github.com/SpiderMan-Park/ScriptViceHookVI
 
@@ -79,3 +85,13 @@ At its root in an x64 Visual Studio developer shell run
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
   cmake --build build --target ScriptHookVI
 No network or game files are required to build the library.
+
+Local source revision 2026-12-23
+Adds a script-bound camera lease on the integrated 1.0.2.1 profile,
+motion FX v1.2 and vehicle window lookup. Experimental, not play-tested.
+Adds optional per-voice balance and frequency control to shvi.sound 1.1
+and an entity-local offset helper for existing world-space particle loops.
+Adds optional script-owner cleanup for SHVI hot removal and replacement.
+The runtime service advertises script_cleanup on supported native hosts.
+Adds optional shvi.controls 1.2 foreground input, 1.3 single-key snapshots and typed
+scripted motion SDK adapters. The runtime is independent of consumer plugins.

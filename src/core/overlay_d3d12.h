@@ -12,22 +12,24 @@
 // created before Install, from ExecuteCommandLists on the presenting thread.
 //
 // Rules it keeps: no back buffer reference is held between presents (a host's
-// ResizeBuffers keeps working); no CPU wait on the GPU in the common path
-// except a per-buffer fence that has normally completed; a fault on the present
+// ResizeBuffers keeps working). A busy GPU skips an overlay frame. A fault on the present
 // thread disables the overlay for the session (logged as module+rva) and the
 // original Present still runs; a faulting callback is unregistered.
 //
-// Known cost: Dear ImGui 1.93's DX12 backend uploads new glyphs (first use of a character at
-// a new size) on the game's queue and waits for that upload on the present thread. That's a
-// one-off hitch when the menu first shows text at a size, never a steady-state wait.
+// New glyphs and VISE canvas revisions are uploaded on the overlay's current
+// command list. Its back buffer fence protects the upload and image resources.
 //
 // Text size: pixel height = scale x back buffer height x kTextScale. 0.06 puts
 // GTA's usual menu scale 0.35 at ~15 px on 720p, ~23 px on 1080p.
 #pragma once
 #include "engine/draw.h"
+#include "overlay_size.h"
+#include "canvas_math.h"
 #include <shvi/vise_draw.h>
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 #include <string>
 
 struct IDXGISwapChain3;
@@ -54,6 +56,9 @@ struct Status {
 // are never tracked.
 bool Install(draw::DrawList* list);
 Status GetStatus();
+bool PresentSeen();
+// No render lock on the script thread. False on unsupported swap chains.
+bool MotionBlurAvailable();
 
 struct PresentContext {
     std::uint32_t width, height, format, backBufferIndex;
@@ -61,6 +66,8 @@ struct PresentContext {
     ID3D12Device* device;
     ID3D12CommandQueue* queue;
     ID3D12GraphicsCommandList* list;  // open, back buffer bound as RTV 0 in RENDER_TARGET state
+    void* backBuffer{};              // borrowed for this callback only
+    std::uint64_t rtv{};
 };
 using PresentFn = void (*)(const PresentContext&, void* user);
 // SHVI_OK, or SHVI_E_INVALID_ARG (null fn, duplicate, or not registered).
@@ -71,6 +78,9 @@ int UnregisterPresent(PresentFn fn, void* user);
 // Unregistration drains frames on other threads. A callback may remove itself.
 int RegisterHud(shvi_vise_hud_fn fn, void* user);
 int UnregisterHud(shvi_vise_hud_fn fn, void* user);
+// A VISE guest may own several HUD callbacks. End each borrow, including
+// faulted calls, before handing the shared canvas owner to the next one.
+void EndHudCallback(const shvi_vise_draw_v1* draw);
 
 // Draws a fixed rect top-left on every present, independent of the list.
 void SetTestPattern(bool on);
@@ -80,8 +90,8 @@ void SetTestPattern(bool on);
 void SetEnabled(bool on);
 
 // Textures for draw::Item::Kind::Image (ABI 1.11 texture_load / draw_image). The registry works without a
-// swap chain; the present thread decodes a texture (WIC, PNG/JPEG/BMP/...) the first time a frame draws it,
-// uploads it on the overlay's own command list and gives it an SRV in the overlay's descriptor heap. One that
+// swap chain; file images are decoded at bootstrap or on one bounded WIC worker.
+// Present only uploads prepared pixels and gives them an SRV in the overlay's descriptor heap. One that
 // fails to decode is logged once and never drawn. Freed textures keep their GPU memory until the frames that
 // may still use them have completed (checked on the present thread, no wait).
 inline constexpr std::uint32_t kMaxTextureSide = 4096;  // larger images are refused at decode
@@ -89,9 +99,22 @@ inline constexpr std::uint32_t kTextureSlots = 448;     // SRVs for textures, be
 // path: absolute. Any thread. The texture id (> 0), or 0 when path is not an existing file. The same
 // owner and path give the same id while it lives.
 std::uint32_t TextureAdd(const std::wstring& path, void* owner);
-bool TextureExists(std::uint32_t id);
+// Bootstrap only, before dispatch starts. No GPU work.
+void WarmRegisteredImages();
+bool TextureExists(std::uint32_t id);  // drawing also requests a cold decode
+// CPU uploads are immutable. A snapshot pins one revision without holding
+// a texture lock during sampling or exposing someone else's pixels.
+struct PixelSource {
+    std::shared_ptr<const std::vector<std::uint8_t>> rgba;
+    std::uint64_t revision{};
+    int w{}, h{};
+};
+PixelSource PixelSnapshot(void* owner, std::uint32_t id);
 std::uint32_t Pixels(void* owner,std::uint32_t id,const std::uint32_t* bgra,int width,int height);
-bool ImageSize(std::uint32_t id,int& width,int& height);
+bool ImageSize(std::uint32_t id,int& width,int& height,int* frames=nullptr,int* duration=nullptr);
+void Preload(void* owner,const int* ids,int count);
+bool HeaderSize(std::uint32_t id,int& width,int& height,int* frames,int* duration);
+bool DropDecoded(void* owner,std::uint32_t id);
 bool FreeImage(void* owner,std::uint32_t id);
 // Any thread. Drops every texture of owner (plugin unload).
 void TextureFreeOwner(void* owner);

@@ -49,6 +49,29 @@ typedef struct shvi_vise_host_v14 {
     vise_status_t (VISE_CALL *unregister_key)(void*, vise_handle_t);
 } shvi_vise_host_v14;
 
+/* Append-only wire format through VISE 1.10. The optional pause and hook
+ * services are unavailable on this host. Their descriptors stay opaque.
+ * Use query_capability before accessing any optional service. */
+struct vise_pause_entry_desc_v1;
+struct vise_hook_desc_v1;
+typedef void (VISE_CALL *shvi_vise_log_line_fn)(void*,uint64_t,vise_log_level_t,vise_str_view_t);
+typedef struct shvi_vise_host_v110 {
+    shvi_vise_host_v14 v14;
+    vise_status_t (VISE_CALL *register_pause_entry)(void*,const struct vise_pause_entry_desc_v1*,vise_handle_t*);
+    vise_status_t (VISE_CALL *unregister_pause_entry)(void*,vise_handle_t);
+    vise_status_t (VISE_CALL *set_pause_page_active)(void*,vise_handle_t,int32_t);
+    vise_status_t (VISE_CALL *return_to_pause_entry)(void*,vise_handle_t);
+    vise_status_t (VISE_CALL *register_hook)(void*,const struct vise_hook_desc_v1*,vise_handle_t*);
+    vise_status_t (VISE_CALL *unregister_hook)(void*,vise_handle_t);
+    vise_status_t (VISE_CALL *read_log)(void*,uint64_t,shvi_vise_log_line_fn,void*,uint64_t*);
+} shvi_vise_host_v110;
+
+static inline const shvi_vise_host_v110* shvi_vise_guest_v110(const vise_host_api_v1* host) {
+    if (!host || host->size < sizeof(shvi_vise_host_v110) ||
+        host->abi_major != 1 || host->abi_minor < 10) return NULL;
+    return (const shvi_vise_host_v110*)host;
+}
+
 static inline const shvi_vise_host_v12* shvi_vise_guest_v12(const vise_host_api_v1* host) {
     if (!host || host->size < sizeof(shvi_vise_host_v12) ||
         host->abi_major != 1 || host->abi_minor < 2) return NULL;
@@ -69,6 +92,10 @@ static inline const shvi_vise_host_v14* shvi_vise_guest_v14(const vise_host_api_
 #ifdef __cplusplus
 }
 static_assert(sizeof(vise_host_api_v1) == 88);
+static_assert(sizeof(shvi_vise_host_v110)==240 && offsetof(shvi_vise_host_v110,v14)==0);
+static_assert(offsetof(shvi_vise_host_v110,register_pause_entry)==184 &&
+              offsetof(shvi_vise_host_v110,register_hook)==216 &&
+              offsetof(shvi_vise_host_v110,read_log)==232);
 static_assert(offsetof(shvi_vise_host_v12, is_menu_open) == 88);
 static_assert(sizeof(shvi_vise_host_v12) == 104 && sizeof(shvi_vise_image_v1) == 40);
 static_assert(sizeof(shvi_vise_host_v13) == 128 && offsetof(shvi_vise_host_v13,subscribe_event)==104);

@@ -9,6 +9,7 @@
 // Native code only. Managed runtimes (CLR/CoreCLR) are not fiber-aware; the
 // managed layer uses async/await on the game thread instead (ARCHITECTURE.md, E).
 #pragma once
+#include "plugin_cost.h"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,7 +29,7 @@ public:
     FiberScheduler& operator=(const FiberScheduler&) = delete;
 
     // Thread-safe; the script starts on the next Tick().
-    int Add(void* owner, ScriptFn fn, void* user, std::size_t stackSize = 0);
+    int Add(void* owner, ScriptFn fn, void* user, std::size_t stackSize = 0, cost::Ticket meter = {});
     // Thread-safe; the owner's fibers stop and are freed on the next Tick().
     void RemoveOwner(void* owner);
     // Game thread only, outside every script fiber: the owner's scripts (running and pending) stop
@@ -61,6 +62,7 @@ private:
         std::uint64_t wakeAt = 0;
         State state = State::Ready;
         FiberScheduler* sched = nullptr;
+        cost::Ticket meter;
     };
 
     static void __stdcall FiberProc(void* param);

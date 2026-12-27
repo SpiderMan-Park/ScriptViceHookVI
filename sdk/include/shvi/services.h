@@ -29,6 +29,9 @@ typedef struct shvi_runtime_v1 {
     uint32_t size;
     uint16_t abi_major, abi_minor;
     int (*session)(shvi_session_v1* out);
+    /* Query "script_cleanup" from an active script tick, never cache a
+     * load-time miss. Reports native hot-reload support, not current tick
+     * ownership, the presence of a plugin export or process-exit cleanup. */
     int (*has)(const char* capability);
     int (*plugin)(uint32_t index, shvi_plugin_v1* out);
     /* Advisory claims for cooperating plugins. The first owner holds a name

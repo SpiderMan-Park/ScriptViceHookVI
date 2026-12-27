@@ -18,6 +18,22 @@
 
 namespace shvi {
 
+// Last completed readiness check. Scheduling may follow script workers only
+// while the core is running. This hint never authorizes a call or native.
+inline std::atomic<bool> g_scriptTurnsLive{false};
+
+// Exchanged only inside an outer script turn. Only a fully validated SDK
+// observation can arm a recheck. A hint is never a substitute for a read.
+struct ScriptFrameHint {
+    std::uint64_t epoch{};
+    std::uint32_t frame{};
+    bool probe{}, sampled{}, unchanged{};
+    // Valid only inside this serialized script turn, never retained.
+    std::atomic<std::uint32_t>* fenceOwner{};
+    std::uint32_t prior{}, candidate{};
+};
+inline thread_local ScriptFrameHint t_scriptFrame{};
+
 // Set by the core DLL; a profile calls it after the engine's physics fence when the
 // opt-in post-physics hook is installed. Stays null in tools that link the profiles
 // without the core (shvi_scan, shvi_tests).
@@ -50,7 +66,14 @@ public:
 
     // What the invoker calls for a hash: an engine thunk or a VI script native
     // (engine_call.h), or nothing.
+    // Optional service mode uses an existing owner's callbacks. Only the
+    // original offline/readiness and entity identity readers may be attached.
+    virtual bool OpenReaders(const pe::Module&) { return false; }
     virtual NativeTarget FindTarget(std::uint64_t hash) = 0;
+
+    // Internal only. A frame-local movement must never enter a delayed queue.
+    virtual int NativePreflight(std::uint64_t, std::uint64_t,
+                                const std::uint64_t*, unsigned) { return 0; }
 
     // The signature set, exposed so tools/scan can check it against an exe on
     // disk. Profiles that keep their targets private return {}.
@@ -71,12 +94,17 @@ public:
     // Unknown keeps plugins off (ReadyGate).
     virtual Readiness GameReady() { return Readiness::Unknown; }
 
+    // Script thread only. A failed sample is distinct from a destroyed world.
+    // The pair is opaque: never dereference either address outside the profile.
+    virtual bool EntityWorld(std::uintptr_t&, std::uintptr_t&) const { return false; }
+
     virtual std::uint64_t* GlobalPtr(std::int32_t /*index*/) { return nullptr; }
 
     // Entities (ABI 1.2). A reference is the game's 16-byte script entity
     // reference (two u64). WorldGetAll returns the live count or a negative
     // SHVI_E_* status (-4 = unsupported). Game thread, inside a script callback.
     virtual int WorldGetAll(std::uint32_t /*kind*/, std::uint64_t* /*refs*/, int /*max*/) { return -4; }
+#include "vice_world_profile.inc"
     virtual void* EntityPtr(const std::uint64_t* /*ref*/) { return nullptr; }
 
     // Module statics (ABI 1.3, VI's getGlobalPtr): field `field` of module
@@ -112,6 +140,14 @@ public:
     // ABI 1.10: 0 when this tick follows a script that may own entities (see shvi.h script_owner_tick); -2 after
     // asking for a tick that does.
     virtual int OwnerTick() { return 0; }
+    virtual int PeekOwnerTick() const { return -4; }
+    // Internal only. Cleanup must not inherit the legacy permissive
+    // OwnerTick fallback on profiles without a verified script context.
+    virtual bool SupportsScriptCleanup() const { return false; }
+    virtual int ScriptCleanupTick() { return -4; }
+    // Reuse the profile's script context stack. No identity is exposed
+    // to the plugin. Every successful entry requires LeaveScriptContext.
+    virtual int EnterCameraContext(std::uintptr_t& /*identity*/) { return -4; }
     // ABI 1.14 game_call with SHVI_CALL_SCRIPT_HEAP: runs fn(user) on this thread inside the game's script heap.
     // 0, -4 when the build's heaps are not known, -6 when fn (or entering the heap) faulted.
     virtual int RunInScriptHeap(void (* /*fn*/)(void*), void* /*user*/) { return -4; }

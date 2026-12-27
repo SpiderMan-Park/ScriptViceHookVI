@@ -4,6 +4,16 @@
 
 ScriptViceHookVI loads native `.asi` plugins for **GTA VI offline story mode** on Windows x64. On Larp it can also load supported loose game assets. The runtime ships as one DLL. Choose your own mods.
 
+## RC12 source snapshot
+
+The current source tree targets x64 MSVC and the 1794606036 offline build. Its native ABI remains SHVI 1.18. VISE 1.10 registration, optional services and 178 direct-import entries are included. The 351-name ViceHook table is a compatibility reference. Some operations are conditional on host support. Use the official ViceHook distribution for plugins that require it.
+
+Run the focused offline checks from the checkout using an existing writable scratch folder.
+
+    powershell.exe -NoProfile -File .\tests\rc12\Verify.ps1 -Scratch $env:TEMP
+
+The tests include software D3D12 WARP checks. No in-game validation is implied. Group composition is exercised in an isolated rendering test. The in-game overlay in this snapshot still applies alpha per primitive, so overlapping translucent groups can differ from the reference. Keep any existing asset and preference directories when removing this host.
+
 ## Local RC8 build
 
 Five individually discoverable story operations extend the existing ABI. Opening speed, wallet capacity, snow level, parent-specific inventory slot queries and single-item delivery are optional. This build has no trainer dependency. See [story.h](sdk/include/shvi/story.h).

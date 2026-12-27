@@ -15,6 +15,12 @@ struct Placement {
     explicit operator bool() const noexcept { return family != Family::None; }
 };
 
+// Only a verified native mods placement can reach the Scarlett resource path.
+// Family is independent of the title identity and plugin capability checks.
+inline constexpr bool SupportsGameMount(Family family) noexcept {
+    return family == Family::Larp || family == Family::Vodka;
+}
+
 inline const char* Name(Family family) noexcept {
     switch (family) {
     case Family::Larp: return "larp";

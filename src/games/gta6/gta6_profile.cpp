@@ -39,6 +39,9 @@
 // handlers will join them once the VM's native dispatch is found.
 #include "core/engine_call.h"
 #include "core/game_profile.h"
+#include "core/frame_admission.h"
+#include "core/profiles.h"
+#include "core/frame_timing.h"
 #include "core/log.h"
 #include "core/pattern.h"
 #include "core/probes.h"
@@ -1862,8 +1865,8 @@ std::size_t Unwind() {
 }
 }  // namespace script_context
 
-// Runs after each outermost script_call. The gate pins the first thread and spaces ticks
-// (scripts call many times a frame), so plugins tick about once a frame on the script thread.
+// Runs after each outermost script_call. Regular turns are rate limited.
+// The game can migrate its script work to another worker every frame.
 void TickAfterScriptCall() {
     if (!g_vi.tick) return;
     static std::atomic<std::uint64_t> ticks{0};
@@ -1876,8 +1879,65 @@ void TickAfterScriptCall() {
     // A ped creation that found no owning script on its tick asked for one tick after a call that has one.
     const bool ownerTick = g_wantOwnerTick.load(std::memory_order_relaxed) && SehOwnerMayCreate() &&
                            g_wantOwnerTick.exchange(false, std::memory_order_relaxed);
-    if (!g_vi.gate.Allow(GetCurrentThreadId(), NowUs()) && !storyTick && !ownerTick) return;
-    g_tickThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    const auto thread = GetCurrentThreadId();
+    const auto now = NowUs();
+    const bool live = g_scriptTurnsLive.load(std::memory_order_acquire);
+    const bool scheduled = g_vi.gate.Allow(thread, now, live);
+    if (timing::active()) {
+        // Replay the old admission rule on the same sequence of arrivals.
+        // No second invocation of either the game or any plugin.
+        static gta6::TickGate prior{15000};
+        static std::uint64_t prev{}, last{}, oldMax{}, newMax{};
+        static unsigned admitted{}, extra{}, recovered{}, olderOnly{};
+        const bool reference = prior.Allow(thread, now) || storyTick || ownerTick;
+        const bool dispatch = scheduled || storyTick || ownerTick;
+        if (!live) {
+            prev=last=oldMax=newMax=0;
+            admitted=extra=recovered=olderOnly=0;
+        } else {
+            if (reference) {
+                if (prev && now-prev>oldMax) oldMax=now-prev;
+                prev=now;
+                if (!dispatch) ++olderOnly;
+            }
+            if (dispatch) {
+                if (last && now-last>newMax) newMax=now-last;
+                last=now;
+                if (!scheduled) ++extra;
+                if (!reference) ++recovered;
+                if (++admitted==180) {
+                    SHVI_LOG("[perf turns] t=%llu count=%u special=%u newOnly=%u oldOnly=%u oldMax=%llu newMax=%llu",
+                        static_cast<unsigned long long>(now),admitted,extra,recovered,olderOnly,
+                        static_cast<unsigned long long>(oldMax),static_cast<unsigned long long>(newMax));
+                    oldMax=newMax=0;
+                    admitted=extra=recovered=olderOnly=0;
+                }
+            }
+        }
+    }
+    // A new frame can arrive *before* the next regular 15 ms turn even
+    // without a preceding repeat. Check only the clock between regular
+    // turns. The core validates the world, owner and epoch before handoff.
+    static ScriptFrameHint observed{};
+    static frame_admission::Probes probes;
+    static std::uint64_t firstSeen{};
+    struct GapStats {
+        unsigned attempts{}, early{}, switched{}, same{}, refused{}, repeated{}, armed{};
+        std::uint64_t lastArm{}, lastOther{}, lastEarly{};
+    };
+    static GapStats gap{};
+    if (!live) { observed={}; probes.reset(); gap={}; }
+    const bool probe = !scheduled && !storyTick && !ownerTick;
+    const auto priorOwner=g_tickThreadId.load(std::memory_order_acquire);
+    if (probe) {
+        if (!live || !t_tickThread || !priorOwner || !observed.epoch) return;
+        if (!probes.due(now)) {
+            if(timing::active()) { ++gap.early; gap.lastEarly=now; }
+            return;
+        }
+        if (thread != priorOwner && timing::active()) { ++gap.switched; gap.lastOther=now; }
+        if(timing::active()) ++gap.attempts;
+    }
     std::uint64_t n = ticks.fetch_add(1, std::memory_order_relaxed);
     if (n == 0) SHVI_LOG("gta6: first tick (after script_call, thread %lu)", GetCurrentThreadId());
     // T1.4 runtime check: script_call rate per tick (async continuations resume through it).
@@ -1889,8 +1949,51 @@ void TickAfterScriptCall() {
         lastCalls = c;
     }
     gta6::ScopedScriptThread ctx(g_vi.threadMode, g_vi.threadEngine);
-    MakePendingMoves();
+    // No worker publication or pending movement before the core admits a
+    // real turn. Story and owner requests need that particular VM context.
+    t_scriptFrame={observed.epoch,observed.frame,probe,false,false,
+        &g_tickThreadId,priorOwner,static_cast<std::uint32_t>(thread)};
+    frame_admission::current={probe ? nullptr : MakePendingMoves,storyTick||ownerTick};
     g_vi.tick();
+    const auto sample=t_scriptFrame;
+    const auto outcome=frame_admission::current;
+    frame_admission::current={};
+    t_scriptFrame={};
+    if (!g_scriptTurnsLive.load(std::memory_order_acquire)) {
+        observed={}; probes.reset(); gap={};
+    } else if (outcome.dispatched || outcome.skipped) {
+        const bool repeat=observed.epoch==sample.epoch && observed.frame==sample.frame;
+        if (!repeat) {
+            if (probe && timing::active())
+                SHVI_LOG("[perf reentry] t=%llu from=%u to=%u ageUs=%llu handoff=%u",
+                    static_cast<unsigned long long>(now),observed.frame,sample.frame,
+                    static_cast<unsigned long long>(now-firstSeen),unsigned(thread!=priorOwner));
+            if(timing::active() && observed.epoch==sample.epoch &&
+               (sample.frame-observed.frame>1u || now-firstSeen>50000u)){
+                const auto at=[&](std::uint64_t t)->unsigned long long{return t>=firstSeen?t-firstSeen:0;};
+                SHVI_LOG("[perf dispatch] from=%u to=%u dt=%llu repeats=%u armed=%u lastArm=%llu early=%u lastEarly=%llu other=%u lastOther=%llu probes=%u same=%u refused=%u",
+                    observed.frame,sample.frame,at(now),gap.repeated,gap.armed,at(gap.lastArm),
+                    gap.early,at(gap.lastEarly),gap.switched,at(gap.lastOther),gap.attempts,gap.same,gap.refused);
+            }
+            firstSeen=now;
+            probes.advance(now);
+            gap={};
+        } else {
+            if(timing::active()) ++gap.repeated;
+            probes.repeat(now,scheduled);
+            if(timing::active()) { ++gap.armed; gap.lastArm=now; }
+        }
+        observed={sample.epoch,sample.frame};
+    } else if (probe) {
+        if (sample.unchanged) probes.repeat(now,false);
+        else probes.reset();
+        if (timing::active()) {
+            if (sample.unchanged) ++gap.same;
+            else ++gap.refused;
+        }
+    } else {
+        observed={}; probes.reset(); gap={};
+    }
     if (std::size_t open = script_context::Unwind()) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1) < 8) SHVI_LOG("gta6: %zu script context(s) left open over a wait, put back", open);
@@ -2036,6 +2139,31 @@ public:
     std::vector<std::wstring_view> OnlineCommandLineFlags() const override {return {L"-online",L"-goOnline",L"-multiplayer"};}
     std::vector<scan::Target> ScanTargets() const override { return XboxTargets(); }
 
+    // No call-site, input, rendering, wait or camera interception in child mode.
+    // Reuse the independently validated SHVI session and identity readers.
+    bool OpenReaders(const pe::Module& exe) override {
+        const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(exe.image.begin);
+        const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(exe.image.begin+dos->e_lfanew);
+        const auto build=nt->FileHeader.TimeDateStamp;
+        if(build!=1794606036u || !profiles::Match(build,exe.image.size,nt->FileHeader.Machine))return false;
+        auto wanted=XboxTargets();
+        std::erase_if(wanted,[](const auto& item){
+            return item.name!=target::kModeLayout && item.name!=target::kGameModeObj &&
+                   item.name!=target::kEntityResolve && item.name!=target::kPoolPeds &&
+                   item.name!=target::kPlayerPedObj;
+        });
+        const auto found=scan::ResolveAll(scan::Scanner(exe),wanted);
+        if(!found.Ok()||!found.Get(target::kModeLayout)||!found.Get(target::kGameModeObj)||
+           !found.Get(target::kEntityResolve)||!found.Get(target::kPlayerPedObj)||
+           !found.Get(target::kPoolPeds))return false;
+        modeGlobal_=found.Get(target::kGameModeObj);
+        entityResolve_=reinterpret_cast<EntityResolveFn>(found.Get(target::kEntityResolve));
+        playerPed_=found.Get(target::kPlayerPedObj);
+        poolPeds_=found.Get(target::kPoolPeds);
+        build_=build;
+        readerBase_=exe.image.begin;
+        return true;
+    }
     ResolveResult Resolve(const HostInfo& host, const pe::Module& exe, std::string* log) override {
         auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(exe.image.begin);
         auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(exe.image.begin + dos->e_lfanew);
@@ -2191,6 +2319,7 @@ public:
         }
         return static_cast<int>(live > 0x7FFFFFFF ? 0x7FFFFFFF : live);
     }
+#include "vice_world_gta6.inc"
     Readiness GameReady() override {
         // Once per session: log the title version next to the PE timestamp
         // that game_build() reports and the native table is keyed by (T1.13).
@@ -2204,6 +2333,37 @@ public:
         if (!playerPed_) return Readiness::Unknown;
         int v = SehReadPlayerPed(playerPed_);
         return v < 0 ? Readiness::Unknown : v ? Readiness::Ready : Readiness::NotReady;
+    }
+    bool EntityWorld(std::uintptr_t& references, std::uintptr_t& peds) const override {
+        // Sample only the two pool globals already used by WorldGetAll.
+        // A missing player alone can mean a transient script handoff.
+        const auto referenceBase=readerBase_?readerBase_:g_heaps.imageBase;
+        if (build_ != 1794606036u || !referenceBase || !poolPeds_) return false;
+        __try {
+            references = *reinterpret_cast<const std::uintptr_t*>(referenceBase + 0x98F84A0);
+            peds = *reinterpret_cast<const std::uintptr_t*>(poolPeds_);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+    int NativePreflight(std::uint64_t requested, std::uint64_t mapped,
+                        const std::uint64_t* args, unsigned count) override {
+        static const auto move = EngineHash("SET_ENTITY_COORDS_NO_OFFSET");
+        if (build_ != 1794606036u || (mapped != move && requested != move)) return SHVI_OK;
+        if (mapped != move) return SHVI_E_UNSUPPORTED;
+        if (!args || count < 2 || !args[0]) return SHVI_E_INVALID_ARG;
+        if (!entityResolve_ || !g_ownerCheckBase || !g_jobWaitOriginal) return SHVI_E_UNSUPPORTED;
+        const auto wait=[](const char* cause){
+            if(timing::active()) SHVI_LOG("[perf step-owner] t=%llu thread=%lu cause=%s",
+                static_cast<unsigned long long>(NowUs()),GetCurrentThreadId(),cause);
+            return SHVI_E_NOT_READY;
+        };
+        if (!t_tickThread) return wait("context");
+        const void* entity = EntityPtr(args);
+        if (!entity) return wait("entity");
+        // The ordinary SET_ENTITY_COORDS deferral path is deliberately separate.
+        const int jobs=SehEntityJobsPending(g_ownerCheckBase,entity);
+        if(jobs!=0) return wait(jobs>0?"pending":"unknown");
+        return SHVI_OK;
     }
     void* EntityPtr(const std::uint64_t* ref) override {
         if (!entityResolve_ || !ref || ref[0] == 0) return nullptr;  // the engine skips null refs too
@@ -2517,6 +2677,19 @@ public:
     void* GameTls() override { return g_tlsKnown ? reinterpret_cast<void*>(EngineTlsBlock()) : nullptr; }
     // ABI 1.18: only when every piece of the loader was found (InstallUiTextures).
     uitex::Backend* UiTextures() override { return uiTextures_.get(); }
+    bool SupportsScriptCleanup() const override {
+        return build_ == 1794606036u && g_ownerCheckBase != 0;
+    }
+    int ScriptCleanupTick() override {
+        if (!SupportsScriptCleanup()) return SHVI_E_UNSUPPORTED;
+        if (!t_tickThread) return SHVI_E_NOT_READY;
+        return OwnerTick();
+    }
+    int PeekOwnerTick() const override {
+        if(!SupportsScriptCleanup())return SHVI_E_UNSUPPORTED;
+        if(!t_tickThread)return SHVI_E_NOT_READY;
+        return SehOwnerMayCreate()?SHVI_OK:SHVI_E_NOT_READY;
+    }
     int OwnerTick() override {
         if (!g_ownerCheckBase || !t_tickThread) return SHVI_OK;  // a build whose owner check we do not know: as before
         if (SehOwnerMayCreate()) return SHVI_OK;
@@ -2524,6 +2697,13 @@ public:
         return SHVI_E_NOT_READY;
     }
     int EnterScriptContext(std::uint32_t program) override {
+        return EnterNamedContext(program,nullptr);
+    }
+    int EnterCameraContext(std::uintptr_t& identity) override {
+        if(!t_tickThread||script_context::t_depth!=0)return SHVI_E_NOT_READY;
+        return EnterNamedContext(kMainStory,&identity);
+    }
+    int EnterNamedContext(std::uint32_t program,std::uintptr_t* identity) {
         namespace sc = script_context;
         if (build_ != 1794606036u || !g_heaps.imageBase) return SHVI_E_UNSUPPORTED;
         if (sc::t_depth >= sc::kMaxDepth) return SHVI_E_INVALID_ARG;
@@ -2532,9 +2712,10 @@ public:
         const std::uintptr_t slot = tls + g_vi.threadEngine.tlsThreadOffset;
         std::uintptr_t script = sc::SehFindInstance(instances_, program);
         if (!script) script = sc::SehFindArrayEntry(g_heaps.imageBase, program);
+        if (identity && !script) return SHVI_E_NOT_READY;
         const std::uintptr_t cur = script ? sc::SehCurrentVmThread(slot) : 0;
         static std::atomic<int> logged{0};
-        if (logged.fetch_add(1) < 16)
+        if (!identity && logged.fetch_add(1) < 16)
             SHVI_LOG("gta6: script context 0x%08X: script %p, current VM thread %p", program,
                      reinterpret_cast<void*>(script), reinterpret_cast<void*>(cur));
         if (!script) {
@@ -2553,6 +2734,7 @@ public:
         const std::uintptr_t ownerSlot = cur + sc::kVmOwner;
         sc::t_stack[sc::t_depth++] = {{ownerSlot, *reinterpret_cast<const std::uintptr_t*>(ownerSlot)}, frame};
         *reinterpret_cast<std::uintptr_t*>(ownerSlot) = script;
+        if (identity) *identity=script;
         return SHVI_OK;
     }
     std::size_t EndScriptContexts() override { return script_context::Unwind(); }
@@ -2778,6 +2960,7 @@ private:
     bool keysMatch_ = false;
     std::uintptr_t scriptStore_ = 0;
     std::uintptr_t scriptMgrUpdate_ = 0;
+    std::uintptr_t readerBase_ = 0;
     std::uintptr_t modeGlobal_ = 0;
     EntityResolveFn entityResolve_ = nullptr;
     EntityMakeRefFn entityMakeRef_ = nullptr;
